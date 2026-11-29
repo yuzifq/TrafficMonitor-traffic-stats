@@ -6,7 +6,10 @@ Which app is using your bandwidth? `ProcessTrafficPlugin` is a third-party plugi
 
 [Installation](#install) · [Upgrading](#upgrade) · [FAQ](#faq)
 
-<img width="443" height="440" alt="image" src="https://github.com/user-attachments/assets/9ee482b9-0ce8-4870-9cec-014c1b1deb9e" />
+Widgets can be adjusted to have a transparent background.
+
+<img width="443" height="440" alt="image" src="https://github.com/user-attachments/assets/9ee482b9-0ce8-4870-9cec-014c1b1deb9e" /><img width="443" height="440" alt="image" src="https://github.com/user-attachments/assets/2592e933-7d92-4a46-8e74-155bcaebcf0c" />
+
 
 <img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/f887b1c2-759f-45e4-a9f9-179c383a47d4" />
 
