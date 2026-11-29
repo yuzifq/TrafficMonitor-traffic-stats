@@ -6,7 +6,9 @@
 
  [安装](#install) · [旧版升级](#upgrade) · [常见问题](#faq)
 
-可以调整为透明背景。
+
+小组件可以调整为透明背景。
+
 <img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/8c2b3a19-b764-4f9d-8d65-28f79f64ad7f" /><img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/fd7c2c3c-814f-4d13-b5ca-0505456b4e9a" />
 
 
