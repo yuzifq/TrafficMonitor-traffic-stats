@@ -4,21 +4,22 @@
 
 Which app is using your bandwidth? `ProcessTrafficPlugin` is a third-party plugin for [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor). See per-process download and upload rates on your desktop, expand a process to inspect remote IP addresses, or compare process and adapter traffic over a selected period.
 
-**[Download for Windows x64 (Releases)](https://github.com/Yuzifq/TrafficMonitor-traffic-stats/releases)** · [Installation](#install) · [Upgrading](#upgrade) · [FAQ](#faq)
+[Installation](#install) · [Upgrading](#upgrade) · [FAQ](#faq)
 
-<img src="./docs/images/widget-en.png" width="336" alt="Pinned desktop widget showing adapter speeds and download and upload rates for three processes">
+<img width="443" height="440" alt="image" src="https://github.com/user-attachments/assets/9ee482b9-0ce8-4870-9cec-014c1b1deb9e" />
 
-<details>
+<img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/f887b1c2-759f-45e4-a9f9-179c383a47d4" />
+
+
 <summary>Preview the details window with IPv4 and IPv6 traffic expanded (sample data)</summary>
 
-![A browser process expanded to show two remote IP addresses and their individual download and upload rates](./docs/images/details-en.png)
+<img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/04953e91-d9f9-4bb2-a8e6-8532eda6e0b6" />
 
-</details>
 
 <a id="install"></a>
 ## Installation and first use
 
-1. Use Windows x64 and a version of TrafficMonitor that supports plugin API `7`. Download the prebuilt plugin from Releases above. **Visual Studio is not required.**
+1. Use Windows x64 and a version of TrafficMonitor that supports plugin API `7`. Download the prebuilt plugin from Releases above. 
 2. Exit TrafficMonitor. Place the plugin DLL from the release package in the `plugins/` folder beside `TrafficMonitor.exe`. When updating, replace the old DLL so that only one copy of the plugin is installed. If you have legacy history, see [Upgrading](#upgrade) first.
 3. Start TrafficMonitor **as administrator** and confirm the plugin is loaded in the plugin manager. On first use, the desktop widget is visible and stays on top.
 4. Select **Open traffic details** on the widget. Alternatively, right-click the plugin in TrafficMonitor’s plugin manager and choose **Traffic Details**. Select **Options** in the details window to choose an adapter, change the language, or adjust the display.
