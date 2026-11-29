@@ -19,7 +19,7 @@
 
 <summary>查看详情窗口：展开一个进程的 IPv4 / IPv6 明细（示例数据）</summary>
   
-<img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/5775126e-75de-456c-b8a0-a8212a9ad98b" />
+<img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/517730e1-7b83-4443-8f45-0fd5c97cbea5" />
 
 
 <a id="install"></a>
