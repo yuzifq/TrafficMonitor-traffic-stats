@@ -9,7 +9,8 @@
 
 小组件可以调整为透明背景。
 
-<img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/8c2b3a19-b764-4f9d-8d65-28f79f64ad7f" /><img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/fd7c2c3c-814f-4d13-b5ca-0505456b4e9a" />
+<img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/8c2b3a19-b764-4f9d-8d65-28f79f64ad7f" /><img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/c7ebe5a7-1d97-4def-8832-ac93f8c123c9" />
+
 
 
 <img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/19b8def3-3e5f-4503-abe9-985d59003e74" />
