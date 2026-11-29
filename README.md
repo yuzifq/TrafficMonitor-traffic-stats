@@ -11,18 +11,16 @@
 <img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/6ab2daa1-ea35-4e60-a056-3f9aff61f377" />
 
 
-<details>
+
 <summary>查看详情窗口：展开一个进程的 IPv4 / IPv6 明细（示例数据）</summary>
   
 <img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/5775126e-75de-456c-b8a0-a8212a9ad98b" />
 
 
-</details>
-
 <a id="install"></a>
 ## 安装与首次使用
 
-1. 准备 Windows x64 和支持插件 API `7` 的 TrafficMonitor。从上方 Releases 下载预编译插件，**不需要安装 Visual Studio**。
+1. 准备 Windows x64 和支持插件 API `7` 的 TrafficMonitor。从上方 Releases 下载预编译插件。
 2. 退出 TrafficMonitor，将发布包内的插件 DLL 放入 `TrafficMonitor.exe` 旁的 `plugins/`。更新时替换旧 DLL，同一插件只保留一份。已有旧版历史请先看[升级说明](#upgrade)。
 3. 以**管理员身份**启动 TrafficMonitor，在插件管理器中确认插件已加载。首次启动默认显示置顶小组件。
 4. 点击小组件的「打开主界面」。也可以在 TrafficMonitor 插件管理器中右键本插件，选择「流量详情」。在详情窗口点「选项」可以选择采集网卡、切换语言或调整显示。
