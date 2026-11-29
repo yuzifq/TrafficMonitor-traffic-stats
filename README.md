@@ -6,7 +6,7 @@
 
  [安装](#install) · [旧版升级](#upgrade) · [常见问题](#faq)
 
-<img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/19120674-8dc9-4b86-8a5a-dbadc2112e72" />
+<img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/db9a599f-6f9a-4bbd-8667-274fa3572ed4" />
 
 <img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/6ab2daa1-ea35-4e60-a056-3f9aff61f377" />
 
