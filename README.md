@@ -4,14 +4,18 @@
 
 哪个程序正在占用带宽？`ProcessTrafficPlugin` 是 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 的第三方插件：在桌面看进程上传、下载排行，展开查看远端 IP，或按时段对照进程流量和网卡流量。
 
-**[下载 Windows x64 版（Releases）](https://github.com/Yuzifq/TrafficMonitor-traffic-stats/releases)** · [安装](#install) · [旧版升级](#upgrade) · [常见问题](#faq)
+ [安装](#install) · [旧版升级](#upgrade) · [常见问题](#faq)
 
-<img src="./docs/images/widget-zh.png" width="336" alt="置顶小组件显示网卡速率和三个进程的下载、上传排行">
+<img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/19120674-8dc9-4b86-8a5a-dbadc2112e72" />
+
+<img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/6ab2daa1-ea35-4e60-a056-3f9aff61f377" />
+
 
 <details>
 <summary>查看详情窗口：展开一个进程的 IPv4 / IPv6 明细（示例数据）</summary>
+  
+<img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/5775126e-75de-456c-b8a0-a8212a9ad98b" />
 
-![实时流量窗口中，浏览器进程下方列出两个远端 IP 及各自的下载和上传速率](./docs/images/details-zh.png)
 
 </details>
 
