@@ -2,9 +2,15 @@
 
 #include <Windows.h>
 #include <filesystem>
+#include <cstring>
 #include <intrin.h>
 #include <iterator>
+#include <inaddr.h>
+#include <in6addr.h>
+#include <ip2string.h>
 #include <stdexcept>
+
+#pragma comment(lib, "ntdll.lib")
 
 namespace
 {
@@ -59,6 +65,25 @@ std::wstring Utils::FormatRate(std::uint64_t bytes_per_sec)
 std::wstring Utils::FormatBytes(std::uint64_t bytes)
 {
     return FormatValue(bytes, false);
+}
+
+std::wstring Utils::FormatRemoteAddress(const Traffic::RemoteAmount& remote)
+{
+    wchar_t text[46]{};
+    if (remote.family == 4)
+    {
+        IN_ADDR address{};
+        std::memcpy(&address, remote.address.data(), 4);
+        RtlIpv4AddressToStringW(&address, text);
+    }
+    else if (remote.family == 6)
+    {
+        IN6_ADDR address{};
+        std::memcpy(&address, remote.address.data(), 16);
+        RtlIpv6AddressToStringW(&address, text);
+    }
+    else return L"*";
+    return text;
 }
 
 std::wstring Utils::FormatPercent(std::uint64_t part, std::uint64_t whole)
@@ -137,6 +162,8 @@ bool Utils::IsProtectedHistoryPath(const std::wstring& base_dir, const std::wstr
     const auto first = relative.substr(0, relative.find(L'\\'));
     return _wcsicmp(first.c_str(), L"recovery") == 0 ||
         _wcsicmp(first.c_str(), L"app_traffic_history") == 0 || _wcsicmp(first.c_str(), L"network_traffic_history") == 0 ||
+        _wcsicmp(first.c_str(), L"ip_traffic_history") == 0 ||
+        _wcsicmp(first.c_str(), L"traffic_ui.ini") == 0 ||
         _wcsnicmp(first.c_str(), L"app_traffic_state.tsv", 21) == 0 || _wcsnicmp(first.c_str(), L"history_traffic.dat", 19) == 0;
 }
 

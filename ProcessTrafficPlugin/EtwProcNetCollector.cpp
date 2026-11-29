@@ -23,32 +23,6 @@ const GUID SYSTEM_TRACE_CONTROL_GUID = { 0x9e814aad, 0x3204, 0x11d2, { 0x9a, 0x8
 const GUID TCPIP_PROVIDER_GUID = { 0x9a280ac0, 0xc8e0, 0x11d1, { 0x84, 0xe2, 0x00, 0xc0, 0x4f, 0xb9, 0x98, 0xa2 } };
 const GUID UDPIP_PROVIDER_GUID = { 0xbf3a50c5, 0xa9c9, 0x4988, { 0xa0, 0x05, 0x2d, 0xf0, 0xb7, 0xc8, 0x0f, 0x80 } };
 
-bool IsLoopbackAddress(const unsigned char* address, ULONG size)
-{
-    if (size == 4)
-    {
-        return address[0] == 127;
-    }
-
-    bool zero_prefix = true;
-    for (ULONG i = 0; i < 10; ++i)
-    {
-        zero_prefix = zero_prefix && address[i] == 0;
-    }
-    if (!zero_prefix)
-    {
-        return false;
-    }
-    if (address[10] == 0xff && address[11] == 0xff)
-    {
-        return address[12] == 127;
-    }
-    for (ULONG i = 10; i < 15; ++i)
-    {
-        zero_prefix = zero_prefix && address[i] == 0;
-    }
-    return zero_prefix && address[15] == 1;
-}
 }
 
 CEtwProcNetCollector::CEtwProcNetCollector()
@@ -333,7 +307,9 @@ void CEtwProcNetCollector::HandleEventRecord(_EVENT_RECORD* event_record)
         ++m_diagnostics.parseFailures;
         return;
     }
-    if (IsLoopbackAddress(source_address.data(), address_size) || IsLoopbackAddress(destination_address.data(), address_size))
+    const unsigned char family = address_size == 16 ? 6 : 4;
+    const bool loopback = Traffic::IsLoopback(source_address, family) || Traffic::IsLoopback(destination_address, family);
+    if (loopback)
     {
         std::lock_guard<std::mutex> lock(m_rateMutex);
         m_diagnostics.loopbackBytes += transfer_size;
@@ -344,7 +320,7 @@ void CEtwProcNetCollector::HandleEventRecord(_EVENT_RECORD* event_record)
     {
         Traffic::NetworkEvent event;
         event.key.pid = process_id;
-        event.key.family = address_size == 16 ? 6 : 4;
+        event.key.family = family;
         event.key.protocol = is_tcp ? 6 : 17;
         event.key.local = source_address;
         event.key.remote = destination_address;
@@ -358,7 +334,7 @@ void CEtwProcNetCollector::HandleEventRecord(_EVENT_RECORD* event_record)
         event.lifecycle = lifecycle;
         event.preStart = before_start;
         event.retransmit = retransmit;
-        event.loopback = IsLoopbackAddress(source_address.data(), address_size) || IsLoopbackAddress(destination_address.data(), address_size);
+        event.loopback = loopback;
         event.hasEndpoints = TryGetFixedProperty(event_record, L"sport", &event.key.localPort, 2) == ERROR_SUCCESS &&
             TryGetFixedProperty(event_record, L"dport", &event.key.remotePort, 2) == ERROR_SUCCESS;
         if (is_tcp)

@@ -173,7 +173,7 @@ void ArchiveFallback(const std::filesystem::path& fixture)
     std::ofstream(root / L"apps.tsv") << "version\t4\napp\t1\tlegacy.exe\n";
     std::ofstream(raw) << "09:00\t1\ta\tb\ncorrupt\n";
     const std::vector<unsigned char> payload{ 1, 0x9c, 4, 1, 0, 10, 11 };
-    {
+    const auto writeArchive = [&](std::uint64_t indexedRx) {
         std::ofstream out(archive, std::ios::binary);
         const auto little = [&](std::uint64_t value, unsigned bytes) {
             for (unsigned i = 0; i < bytes; ++i) { out.put(static_cast<char>(value & 255)); value >>= 8; }
@@ -182,9 +182,10 @@ void ArchiveFallback(const std::filesystem::path& fixture)
         little(1, 4); little(1, 4);
         out.put(10); out.write("legacy.exe", 10);
         little(15, 1); little(kTmhHeaderSize + 11 + kTmhDayIndexSize, 8); little(payload.size(), 8);
-        little(1, 8); little(10, 8); little(11, 8); little(CalculateCrc32(payload.data(), payload.size()), 4);
+        little(1, 8); little(indexedRx, 8); little(11, 8); little(CalculateCrc32(payload.data(), payload.size()), 4);
         out.write(reinterpret_cast<const char*>(payload.data()), payload.size());
-    }
+    };
+    writeArchive(10);
     const auto rawBefore = Contents(raw), archiveBefore = Contents(archive);
     CHistoryTrafficStore store;
     store.Initialize(fixture.wstring());
@@ -194,7 +195,22 @@ void ArchiveFallback(const std::filesystem::path& fixture)
     Check(amount.rxBytes == 10 && amount.txBytes == 11 && store.IsRangeHealthy(range),
         "TMH fallback duplicated a damaged raw file's valid prefix or lost the archive");
     Check(Contents(raw) == rawBefore && Contents(archive) == archiveBefore, "Archive fallback rewrote history");
-    std::cout << "PASS: valid TMH fallback replaces a corrupt raw source without double-counting its prefix\n";
+    std::filesystem::rename(raw, raw.wstring() + L".fixture");
+    const auto exported = fixture / L"archive-export.tsv";
+    std::wstring error;
+    Check(store.ExportRange(range, exported.wstring(), error), "Cannot export legacy TMH archive");
+    const auto expected = Contents(exported);
+    Check(expected == "09:00\tUpload\tDownload\nlegacy.exe\t11\t10\n", "Legacy archive export changed");
+
+    // The payload and its CRC pass. The day total fails after the record callback.
+    writeArchive(12);
+    std::unordered_map<std::wstring, CHistoryTrafficStore::TrafficAmount> totals{ { L"legacy.exe", { 3, 5 } } };
+    Check(!AddTmhRangeTotals(archive, range.start, range.end, totals) && totals.size() == 1 &&
+        totals.at(L"legacy.exe").rxBytes == 3 && totals.at(L"legacy.exe").txBytes == 5,
+        "A rejected archive changed previously accumulated totals");
+    Check(!store.ExportRange(range, exported.wstring(), error) && Contents(exported) == expected,
+        "A rejected archive replaced a previous export");
+    std::cout << "PASS: TMH fallback, legacy export and atomic rejection of invalid archive totals\n";
 }
 void MixedSourceMetadata(const std::filesystem::path& fixture)
 {

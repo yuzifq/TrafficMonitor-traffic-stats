@@ -241,6 +241,77 @@ void LedgerChecks()
     std::cout << "PASS: exact ledger, immutable retries/ACK, nonconsuming UI, EStats isolation and path identity\n";
 }
 
+void RemoteRateChecks()
+{
+    CHybridTrafficCollector engine;
+    Traffic::NetworkEvent packet;
+    packet.key.pid = GetCurrentProcessId();
+    packet.key.family = 4;
+    packet.key.protocol = 6;
+    packet.hasEndpoints = true;
+    packet.key.local = { 192, 0, 2, 1 };
+    packet.key.remote = { 203, 0, 113, 2 };
+    packet.timestamp = Traffic::FileTimeNow();
+    packet.bytes = 300;
+    packet.send = true;
+    engine.OnEvent(packet);
+    packet.key.protocol = 17;
+    packet.send = false;
+    packet.bytes = 400;
+    std::swap(packet.key.local, packet.key.remote);
+    engine.OnEvent(packet);
+    packet.key.family = 6;
+    packet.key.local = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 };
+    packet.bytes = 20;
+    engine.OnEvent(packet);
+    auto raw = std::move(engine.m_raw);
+    engine.ProcessRaw(raw, packet.timestamp);
+
+    auto& slice = engine.m_sources.m_slices[{ 1, Traffic::Source::EStats }];
+    slice.key = packet.key;
+    slice.key.remote = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 203, 0, 113, 2 };
+    slice.owner = CTcpEStatsCollector::QueryOwner(packet.key.pid);
+    slice.generation = 1;
+    slice.source = Traffic::Source::EStats;
+    slice.tx = 200;
+    slice.start = slice.end = packet.timestamp;
+    const auto identity = engine.Identity(slice.owner, slice.generation);
+    engine.DrainSources();
+
+    for (unsigned char address = 1; address <= 35; ++address)
+        engine.AccumulateRemote(L"cap", 4, { 198, 51, 100, address }, 1, 2);
+    engine.m_lastPublishTick = GetTickCount64() + 1000;
+    engine.Publish(packet.timestamp);
+    CHybridTrafficCollector::RemoteSnapshot remotes;
+    const auto snapshot = engine.GetSnapshot(&remotes);
+    Check(remotes && remotes->count(identity), "Published frame omitted the app's remote rates");
+    const auto& rates = remotes->at(identity);
+    Check(snapshot.size() == 1 && snapshot[0].rxPerSec == 420 && snapshot[0].txPerSec == 500 && rates.size() == 2,
+        "Per-IP detail changed the app totals or did not merge the remote address");
+    const auto ipv4 = std::find_if(rates.begin(), rates.end(), [](const auto& rate) { return rate.family == 4; });
+    const auto ipv6 = std::find_if(rates.begin(), rates.end(), [](const auto& rate) { return rate.family == 6; });
+    Check(ipv4 != rates.end() && ipv4->address[0] == 203 && ipv4->rx == 400 && ipv4->tx == 500 &&
+        ipv6 != rates.end() && ipv6->address == packet.key.local && ipv6->rx == 20 && !ipv6->tx,
+        "Remote addresses or directions were wrong for TCP, UDP or IPv4-mapped IPv6");
+    const auto& capped = remotes->at(L"cap");
+    Check(capped.size() == 33 && !capped.back().family && capped.back().rx == 3 && capped.back().tx == 6,
+        "A busy application exceeded the IP cap or lost the overflow amounts");
+    Check(engine.PeekPending().deltas.size() == 2, "UI-only IP detail changed the history ledger");
+    engine.Publish(packet.timestamp + 10000000);
+    CHybridTrafficCollector::RemoteSnapshot newer;
+    engine.GetSnapshot(&newer);
+    Check(!newer && remotes->at(identity).size() == 2, "Publishing an empty frame changed the previous IP snapshot");
+    Check(engine.SetCommitSink([](void*) {}, nullptr), "Cannot attach a remote byte sink");
+    engine.AccumulateRemote(identity, 4, { 203, 0, 113, 2 }, 700, 20);
+    engine.m_lastPublishTick = GetTickCount64() - 2000;
+    engine.Publish(packet.timestamp + 30000000);
+    const auto bytes = engine.TakeRemoteBytes();
+    engine.GetSnapshot(&newer);
+    Check(bytes.at(identity).front().rx == 700 && newer->at(identity).front().rx <= 350 &&
+        engine.TakeRemoteBytes().empty(), "Historical IP samples reused normalized rates or replayed a consumed frame");
+    std::cout << "PASS: live remote IP accounting, IPv4/IPv6, UDP receive direction, overflow and unchanged history\n";
+}
+
 void MixedSourceBatchChecks()
 {
     CHybridTrafficCollector engine;
@@ -454,7 +525,7 @@ int wmain(int argc, wchar_t** argv)
         if (argc == 3 && std::wstring(argv[1]) == L"--audit-counters") { OfficialCountersAudit(argv[2]); return 0; }
         if (argc == 3 && std::wstring(argv[1]) == L"--audit-raw") { RawTrafficAudit(argv[2]); return 0; }
         if (argc == 3 && std::wstring(argv[1]) == L"--audit-raw-capture") { RawTrafficAudit(argv[2], true); return 0; }
-        CounterChecks(); KeyChecks(); LifetimeChecks(); LedgerChecks(); ExactConnectionMatchChecks(); MixedSourceBatchChecks(); TcpProofParserChecks(); TcpSourceChecks(); CaptureHealthChecks(); SchedulerChecks(); return 0;
+        CounterChecks(); KeyChecks(); LifetimeChecks(); LedgerChecks(); RemoteRateChecks(); ExactConnectionMatchChecks(); MixedSourceBatchChecks(); TcpProofParserChecks(); TcpSourceChecks(); CaptureHealthChecks(); SchedulerChecks(); return 0;
     }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

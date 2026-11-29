@@ -211,14 +211,23 @@ void CheckStore(const std::filesystem::path& fixture)
     const auto pending_path = fixture / L"network_traffic_history" / L"pending.tsv";
     const auto checkpoint = Read(pending_path);
     Check(store.Flush(true), "Cannot commit records");
+    const auto day = DailyFile(fixture);
+    auto summary = day; summary += L".sum";
+    {
+        // The next range query or restart should be able to reuse this summary immediately.
+        std::array<U64, 3> header{};
+        std::ifstream saved(summary, std::ios::binary);
+        Check(saved.read(reinterpret_cast<char*>(header.data()), sizeof(header)) &&
+            header[1] == std::filesystem::file_size(day) &&
+            header[2] == static_cast<U64>(std::filesystem::last_write_time(day).time_since_epoch().count()),
+            "Post-append summary did not describe the closed day file");
+    }
     Write(pending_path, checkpoint);
     Store recovered;
     recovered.Initialize(fixture.wstring());
     Check(recovered.GetAllTimeTotal().rxBytes == 380 && recovered.GetPreferredAdapter() == L"A",
         "Restart replay duplicated a committed record or lost preference");
     Check(recovered.Flush(true) && recovered.GetAllTimeTotal().rxBytes == 380, "Repeated flush duplicated history");
-    const auto day = DailyFile(fixture);
-    auto summary = day; summary += L".sum";
     Write(summary, "damaged summary");
     Store fallback;
     fallback.Initialize(fixture.wstring());
@@ -432,13 +441,14 @@ void CheckDll(const wchar_t* dll_path, bool collect = true)
     {
     public:
         unsigned reads{};
+        WORD language{ 0x0804 };
         std::wstring directory;
         int GetAPIVersion() override { return 0; }
         const wchar_t* GetVersion() override { return L"1.86"; }
         double GetMonitorValue(MonitorItem) override { ++reads; return 1e30; }
         const wchar_t* GetMonitorValueString(MonitorItem, int) override { ++reads; return L"invalid host value"; }
         void ShowNotifyMessage(const wchar_t*) override {}
-        WORD GetLanguageId() const override { return 0x409; }
+        WORD GetLanguageId() const override { return language; }
         const wchar_t* GetPluginConfigDir() const override { return directory.c_str(); }
         int GetDPI(DPIType) const override { return 96; }
         COLORREF GetThemeColor() const override { return 0; }
@@ -455,6 +465,12 @@ void CheckDll(const wchar_t* dll_path, bool collect = true)
     // Hosts may ask for names/language before supplying their config directory.
     Check(plugin->GetInfo(ITMPlugin::TMI_NAME) != nullptr, "Early plugin metadata failed");
     plugin->OnInitialize(&host);
+    Check(std::wstring(plugin->GetInfo(ITMPlugin::TMI_NAME)) == L"\u8fdb\u7a0b\u6d41\u91cf\u7edf\u8ba1",
+        "Fresh plugin did not inherit the Chinese host language");
+    host.language = 0x0409;
+    plugin->OnInitialize(&host);
+    Check(std::wstring(plugin->GetInfo(ITMPlugin::TMI_NAME)) == L"Process Traffic Stats",
+        "Fresh plugin did not inherit the English host language");
     plugin->OnExtenedInfo(ITMPlugin::EI_CONFIG_DIR, host.directory.c_str());
     Check(std::filesystem::exists(storage / L"app_traffic_state.tsv") &&
         std::filesystem::exists(storage / L"network_traffic_history") &&
@@ -462,7 +478,7 @@ void CheckDll(const wchar_t* dll_path, bool collect = true)
         !std::filesystem::exists(fixture / L"network_traffic_history") &&
         Read(host_directory / L"app_traffic_state.tsv") == root_state,
         "Early metadata or late config selected storage outside host/history");
-    Check(std::wstring(plugin->GetInfo(ITMPlugin::TMI_VERSION)) == L"1.2.1", "Plugin version is not 1.2.1");
+    Check(std::wstring(plugin->GetInfo(ITMPlugin::TMI_VERSION)) == L"2.0.0", "Plugin version is not 2.0.0");
     Check(plugin->GetItem(0) && plugin->GetItem(9) && !plugin->GetItem(10), "Process ranking items changed");
     if (!collect)
     {

@@ -3,12 +3,22 @@
 #include <Windows.h>
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace Traffic
 {
 using U64 = std::uint64_t;
+
+struct RemoteAmount
+{
+    std::array<unsigned char, 16> address{};
+    U64 rx{}, tx{};
+    unsigned char family{}; // 0 is the overflow bucket.
+};
+using RemoteAmounts = std::map<std::wstring, std::vector<RemoteAmount>>;
 
 struct ConnectionKey
 {

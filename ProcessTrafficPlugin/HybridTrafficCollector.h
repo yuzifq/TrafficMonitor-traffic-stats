@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <condition_variable>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -26,6 +27,9 @@ public:
         Traffic::U64 rxPerSec{}, txPerSec{};
         unsigned sources{};
     };
+    using RemoteRate = Traffic::RemoteAmount;
+    using RemoteRates = Traffic::RemoteAmounts;
+    using RemoteSnapshot = std::shared_ptr<const RemoteRates>;
     struct Batch
     {
         Traffic::U64 sequence{};
@@ -49,7 +53,8 @@ public:
     bool Start();
     void Stop();
     bool SetCommitSink(CommitSink sink, void* context);
-    std::vector<AppSnapshot> GetSnapshot() const;
+    std::vector<AppSnapshot> GetSnapshot(RemoteSnapshot* remotes = nullptr) const;
+    RemoteRates TakeRemoteBytes();
     Batch PeekPending();
     void Acknowledge(Traffic::U64 sequence);
     Diagnostics GetDiagnostics() const;
@@ -75,6 +80,8 @@ private:
     void ProcessRaw(std::map<Traffic::ConnectionKey, Raw>& raw, Traffic::U64 now);
     void Publish(Traffic::U64 now);
     void Accumulate(const Delta& delta);
+    void AccumulateRemote(const std::wstring& identity, unsigned char family,
+        std::array<unsigned char, 16> address, Traffic::U64 rx, Traffic::U64 tx);
     void RecordUnknown(Traffic::U64 start, Traffic::U64 end, Traffic::Confidence confidence);
     void RecordCaptureHealth(const CEtwProcNetCollector::Diagnostics& diagnostics, Traffic::U64 now, bool running);
     void DrainSources();
@@ -97,6 +104,9 @@ private:
     Batch m_inflight;
     Traffic::U64 m_sequence{}, m_generation{}, m_lastPublish{}, m_lastPublishTick{};
     std::vector<AppSnapshot> m_snapshot;
+    RemoteRates m_currentRemotes;
+    RemoteRates m_historyRemotes;
+    RemoteSnapshot m_snapshotRemotes;
     Diagnostics m_diagnostics;
     CommitSink m_commitSink{};
     void* m_commitContext{};

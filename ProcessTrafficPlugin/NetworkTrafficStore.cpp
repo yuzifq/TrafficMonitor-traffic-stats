@@ -6,11 +6,13 @@
 #include <charconv>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <string_view>
 
 namespace
 {
 using U64 = std::uint64_t;
+constexpr U64 kMaxEndMs = 265046774399999ULL;
 
 U64 Hash(const char* data, size_t size)
 {
@@ -133,7 +135,7 @@ bool CNetworkTrafficStore::Decode(const std::string& line, Record& record)
     if (!Number(fields[0], record.id) || !Number(fields[1], record.startMs) || !Number(fields[2], record.endMs) ||
         !Number(fields[3], record.rxBytes) || !Number(fields[4], record.txBytes) || !Number(fields[6], flags) ||
         !Number(fields[7], checksum) || flags > 1 || record.id == 0 || record.startMs >= record.endMs ||
-        record.endMs > 265046774399999ULL || checksum != Hash(line.data(), line.rfind('\t'))) return false;
+        record.endMs > kMaxEndMs || checksum != Hash(line.data(), line.rfind('\t'))) return false;
     record.adapterId.assign(fields[5].begin(), fields[5].end());
     record.coarse = flags != 0;
     return !record.adapterId.empty() && ValidId(record.adapterId);
@@ -270,7 +272,7 @@ void CNetworkTrafficStore::SaveSummary(const std::wstring& key, const Day& day) 
     AtomicWrite(path, reinterpret_cast<const char*>(stored.data()), sizeof(stored));
 }
 
-bool CNetworkTrafficStore::RefreshDay(const std::wstring& key) const
+bool CNetworkTrafficStore::RefreshDay(const std::wstring& key, std::vector<Record>* verified) const
 {
     auto& day = m_days[key];
     std::error_code error;
@@ -278,9 +280,11 @@ bool CNetworkTrafficStore::RefreshDay(const std::wstring& key) const
     if (error) { day.healthy = false; return false; }
     const auto write = std::filesystem::last_write_time(DayPath(key), error);
     if (error) { day.healthy = false; return false; }
-    if (day.healthy && day.size == size && day.writeTime == write) return true;
+    if (!verified && day.healthy && day.size == size && day.writeTime == write) return true;
     std::vector<Record> records;
-    const bool valid = ReadDay(key, records);
+    bool valid = true;
+    if (verified) records = std::move(*verified);
+    else valid = ReadDay(key, records);
     day = Summarize(records);
     day.healthy &= valid;
     day.size = size;
@@ -361,41 +365,43 @@ bool CNetworkTrafficStore::Append(const Record& record)
     bool repairable = false;
     std::vector<Record> existing;
     bool committed = false;
-    const bool exists = std::filesystem::exists(path, error);
-    if (error) return false;
-    if (exists)
-    {
-        const bool valid = ReadDay(key, existing, &valid_bytes, &repairable);
-        if (!valid && !repairable) return false;
-        if (!existing.empty() && existing.back().id >= record.id)
-        {
-            const auto previous = std::find_if(existing.begin(), existing.end(), [&](const Record& r) { return r.id == record.id; });
-            if (previous == existing.end() || previous->startMs != record.startMs || previous->endMs != record.endMs ||
-                previous->rxBytes != record.rxBytes || previous->txBytes != record.txBytes ||
-                previous->adapterId != record.adapterId || previous->coarse != record.coarse) return false;
-            committed = true;
-        }
-    }
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+    // Hold the writer from validation through the cache snapshot. An append or
+    // replacement between the prefix check and the write would invalidate both.
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    std::unique_ptr<void, decltype(&CloseHandle)> file(handle, CloseHandle);
+    if (!ReadDay(key, existing, &valid_bytes, &repairable) && !repairable) return false;
+    if (!existing.empty() && existing.back().id >= record.id)
+    {
+        const auto previous = std::find_if(existing.begin(), existing.end(), [&](const Record& r) { return r.id == record.id; });
+        if (previous == existing.end() || previous->startMs != record.startMs || previous->endMs != record.endMs ||
+            previous->rxBytes != record.rxBytes || previous->txBytes != record.txBytes ||
+            previous->adapterId != record.adapterId || previous->coarse != record.coarse) return false;
+        committed = true;
+    }
+    if (!committed) existing.push_back(record);
+    const auto line = committed ? std::string{} : (valid_bytes == 0 ? std::string("network\t1\n") : std::string{}) + Encode(record);
     LARGE_INTEGER position{};
     position.QuadPart = static_cast<LONGLONG>(valid_bytes);
-    bool ok = SetFilePointerEx(file, position, nullptr, FILE_BEGIN) != FALSE;
-    if (ok && repairable) ok = SetEndOfFile(file) != FALSE;
-    const auto line = committed ? std::string{} : (valid_bytes == 0 ? std::string("network\t1\n") : std::string{}) + Encode(record);
+    bool ok = SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) != FALSE;
+    if (ok && repairable) ok = SetEndOfFile(handle) != FALSE;
     DWORD written{};
-    if (ok && !line.empty()) ok = WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) && written == line.size();
-    if (ok) ok = FlushFileBuffers(file) != FALSE;
-    if (!CloseHandle(file)) ok = false;
-    m_days[key].size = 0;
-    const bool refreshed = RefreshDay(key);
-    return ok && refreshed;
+    if (ok && !line.empty()) ok = WriteFile(handle, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) && written == line.size();
+    if (ok) ok = FlushFileBuffers(handle) != FALSE;
+    const bool refreshed = ok && RefreshDay(key, &existing);
+    if (!CloseHandle(file.release())) ok = false;
+    if (ok) return refreshed;
+    // A failed flush or close can still leave a complete record on disk.
+    m_days[key].healthy = false;
+    RefreshDay(key);
+    return false;
 }
 
 bool CNetworkTrafficStore::Add(const CNetworkTrafficCollector::Interval& interval)
 {
-    if (m_root.empty() || interval.startMs >= interval.endMs || !ValidId(interval.adapterId) || interval.adapterId.empty()) return false;
+    if (m_root.empty() || interval.startMs >= interval.endMs || interval.endMs > kMaxEndMs ||
+        !ValidId(interval.adapterId) || interval.adapterId.empty()) return false;
     const bool merge = m_current && !m_current->coarse && !interval.coarse &&
         m_current->adapterId == interval.adapterId && m_current->endMs == interval.startMs &&
         m_current->startMs / 60000 == interval.startMs / 60000 && interval.startMs / 60000 == (interval.endMs - 1) / 60000;
@@ -408,6 +414,7 @@ bool CNetworkTrafficStore::Add(const CNetworkTrafficCollector::Interval& interva
     }
     else
     {
+        if (!m_nextId) return false;
         if (m_current) m_pending.push_back(std::move(*m_current));
         Record record;
         static_cast<CNetworkTrafficCollector::Interval&>(record) = interval;

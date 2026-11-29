@@ -53,7 +53,7 @@ private:
     static Day Summarize(const std::vector<Record>& records);
     bool ReadDay(const std::wstring& key, std::vector<Record>& records, std::uint64_t* valid_bytes = nullptr,
         bool* repairable = nullptr) const;
-    bool RefreshDay(const std::wstring& key) const;
+    bool RefreshDay(const std::wstring& key, std::vector<Record>* verified = nullptr) const;
     bool ReadSummary(const std::wstring& key, Day& day) const;
     void SaveSummary(const std::wstring& key, const Day& day) const;
     bool SaveCheckpoint();

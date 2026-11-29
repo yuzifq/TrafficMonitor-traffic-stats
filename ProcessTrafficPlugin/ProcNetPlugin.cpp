@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -73,10 +74,8 @@ constexpr LocalizedText kStatusStarting{ L"Starting", L"启动中" };
 constexpr LocalizedText kStatusStopped{ L"Stopped", L"已停止" };
 constexpr LocalizedText kStatusError{ L"Error", L"异常" };
 constexpr LocalizedText kTooltipTitle{ L"Real-time traffic ranking", L"实时流量排行" };
-constexpr LocalizedText kTooltipDown{ L" Down=", L" 下载=" };
-constexpr LocalizedText kTooltipUp{ L" Up=", L" 上传=" };
-constexpr LocalizedText kTooltipMenuHint{ L"\nRight-click plugin menu: Traffic Details", L"\n右键插件菜单: 流量详情" };
-constexpr LocalizedText kTooltipStatus{ L"\nStatus: ", L"\n状态: " };
+constexpr LocalizedText kTooltipDown{ L"Download", L"下载" };
+constexpr LocalizedText kTooltipUp{ L"Upload", L"上传" };
 constexpr LocalizedText kDefaultDownLabel{ L"App Dn", L"应用下" };
 constexpr LocalizedText kDefaultUpLabel{ L"App Up", L"应用上" };
 
@@ -126,8 +125,7 @@ CProcNetPlugin& CProcNetPlugin::Instance()
 }
 
 CProcNetPlugin::CProcNetPlugin()
-    : m_tooltip(L"采集器尚未启动。"),
-      m_collectorStarted(false),
+    : m_collectorStarted(false),
       m_historyInitialized(false)
 {
     m_collector.SetCommitSink([](void* context) { static_cast<CProcNetPlugin*>(context)->UpdateHistory(); }, this);
@@ -142,7 +140,7 @@ CProcNetPlugin::CProcNetPlugin()
 CProcNetPlugin::~CProcNetPlugin()
 {
     m_collector.Stop();
-    UpdateHistory();
+    UpdateHistory(true);
     m_historyStore.Checkpoint(true);
     m_networkStore.Flush(true);
 }
@@ -193,7 +191,7 @@ const wchar_t* CProcNetPlugin::GetInfoText(PluginInfoIndex index, CHistoryTraffi
     case TMI_COPYRIGHT:
         return L"Copyright (c) 2026 yuzifq";
     case TMI_VERSION:
-        return L"1.2.1";
+        return L"2.0.0";
     case TMI_URL:
         return L"https://github.com/yuzifq/TrafficMonitor-traffic-stats";
     case TMI_API_VERSION:
@@ -210,21 +208,66 @@ const wchar_t* CProcNetPlugin::GetInfo(PluginInfoIndex index)
 
 const wchar_t* CProcNetPlugin::GetTooltipInfo()
 {
+    const auto options = GetDisplayOptions();
+    if (!options.showTooltip || (options.showWidget && m_detailWindow && m_detailWindow->IsWidgetVisible())) return L"";
+    auto apps = BuildAllApps();
+    if (!options.originalNames && !apps.empty())
+    {
+        EnsureDetailWindow();
+        m_detailWindow->ApplyTooltipNames(apps, options.rows);
+    }
+    // The host consumes this text on its UI thread before requesting the next tip.
+    m_tooltip = BuildTooltipText(apps, options.rows, GetPreferredLanguage());
     return m_tooltip.c_str();
+}
+
+ITMPlugin::OptionReturn CProcNetPlugin::ShowOptionsDialog(void* parent)
+{
+    const auto previous = GetDisplayOptions();
+    auto options = previous;
+    const auto language = GetPreferredLanguage();
+    const auto owner = static_cast<HWND>(parent);
+    const auto previous_adapter = GetNetworkSnapshot().preferredId;
+    auto adapter = previous_adapter;
+    if (!CTrafficDetailWindow::EditOptions(owner, *this, language, options, adapter)) return OR_OPTION_UNCHANGED;
+    const bool preferences_changed = !(options == previous);
+    const bool adapter_changed = adapter != previous_adapter;
+    if (!preferences_changed && !adapter_changed) return OR_OPTION_UNCHANGED;
+
+    bool saved;
+    {
+        std::lock_guard<std::mutex> lock(m_historyMutex);
+        saved = m_historyStore.SetDisplayOptions(options);
+    }
+    if (!saved)
+    {
+        MessageBoxW(owner, GetLocalizedText(language, { L"Could not save plugin options.", L"无法保存插件选项。" }),
+            GetLocalizedText(language, { L"Options", L"选项" }), MB_OK | MB_ICONERROR);
+        return OR_OPTION_UNCHANGED;
+    }
+    const bool switched = adapter_changed && SetNetworkAdapter(adapter);
+    if (adapter_changed && !switched)
+        MessageBoxW(owner, GetLocalizedText(language, { L"Cannot flush history or save adapter selection. Adapter unchanged.",
+            L"无法保存历史或网卡选择，未切换网卡。" }),
+            GetLocalizedText(language, { L"Options", L"选项" }), MB_OK | MB_ICONERROR);
+    if (!preferences_changed && !switched) return OR_OPTION_UNCHANGED;
+    if (previous.showWidget || options.showWidget) ApplyWidgetVisibility(options.showWidget);
+    if (m_detailWindow) m_detailWindow->RefreshOptions();
+    return OR_OPTION_CHANGED;
 }
 
 int CProcNetPlugin::GetCommandCount()
 {
-    return 1;
+    return 2;
 }
 
 const wchar_t* CProcNetPlugin::GetCommandName(int command_index)
 {
-    if (command_index != 0)
-    {
-        return nullptr;
-    }
-
+    if (command_index == 1)
+        return GetLocalizedText(GetPreferredLanguage(), GetDisplayOptions().showWidget
+            ? LocalizedText{ L"Hide traffic widget", L"隐藏流量小组件" }
+            : LocalizedText{ L"Show traffic widget", L"显示流量小组件" });
+    if (command_index != 0) return nullptr;
     return GetLocalizedText(GetPreferredLanguage(), kCommandName);
 }
 
@@ -235,6 +278,43 @@ void CProcNetPlugin::OnPluginCommand(int command_index, void* hWnd, void* para)
     {
         ShowDetailWindow(static_cast<HWND>(hWnd));
     }
+    else if (command_index == 1)
+    {
+        const auto options = GetDisplayOptions();
+        SaveWidgetOptions(!options.showWidget, options.widgetTopmost, static_cast<HWND>(hWnd));
+    }
+}
+
+bool CProcNetPlugin::SaveWidgetOptions(bool enabled, bool pinned, HWND owner, int transparency)
+{
+    EnsureHistoryInitialized();
+    bool saved;
+    {
+        std::lock_guard<std::mutex> lock(m_historyMutex);
+        auto options = m_historyStore.GetDisplayOptions();
+        options.showWidget = enabled;
+        options.widgetTopmost = pinned;
+        if (transparency >= 0) options.widgetTransparency = transparency;
+        saved = m_historyStore.SetDisplayOptions(options);
+    }
+    if (saved) ApplyWidgetVisibility(enabled);
+    else
+    {
+        const auto language = GetPreferredLanguage();
+        MessageBoxW(owner, GetLocalizedText(language, { L"Could not save widget settings.", L"无法保存小组件设置。" }),
+            GetLocalizedText(language, { L"Traffic widget", L"流量小组件" }), MB_OK | MB_ICONWARNING);
+    }
+    return saved;
+}
+
+void CProcNetPlugin::ApplyWidgetVisibility(bool enabled)
+{
+    if (enabled)
+    {
+        EnsureCollectorStarted();
+        EnsureDetailWindow();
+    }
+    if (m_detailWindow) m_detailWindow->SetWidgetVisible(enabled);
 }
 
 void CProcNetPlugin::OnExtenedInfo(ExtendedInfoIndex index, const wchar_t* data)
@@ -245,17 +325,52 @@ void CProcNetPlugin::OnExtenedInfo(ExtendedInfoIndex index, const wchar_t* data)
     }
 }
 
-std::vector<CProcNetPlugin::AppTrafficEntry> CProcNetPlugin::BuildAllApps() const
+void CProcNetPlugin::OnInitialize(ITrafficMonitor* host)
 {
-    const auto snapshot = m_collector.GetSnapshot();
+    if (!host) return;
+    const auto configured = host->GetLanguageId();
+    const auto language = PRIMARYLANGID(configured ? configured : GetUserDefaultUILanguage());
+    {
+        std::lock_guard<std::mutex> lock(m_historyMutex);
+        m_host = host;
+        m_hostLanguage = language == LANG_CHINESE ? CHistoryTrafficStore::DisplayLanguage::Chinese : CHistoryTrafficStore::DisplayLanguage::English;
+    }
+    // Unlike DataRequired, this call runs on the host UI thread.
+    HMODULE module{};
+    if (!m_widgetRestoreQueued && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&CProcNetPlugin::Instance), &module))
+    {
+        m_widgetRestoreQueued = SetTimer(nullptr, 0, 500, [](HWND, UINT, UINT_PTR timer, DWORD) {
+            KillTimer(nullptr, timer);
+            auto& plugin = Instance();
+            plugin.EnsureHistoryInitialized();
+            if (plugin.GetDisplayOptions().showWidget) plugin.ApplyWidgetVisibility(true);
+        }) != 0;
+    }
+}
+
+COLORREF CProcNetPlugin::GetUiAccent() const
+{
+    ITrafficMonitor* host;
+    {
+        std::lock_guard<std::mutex> lock(m_historyMutex);
+        host = m_host;
+    }
+    const auto color = host && host->GetAPIVersion() >= 0 ? host->GetThemeColor() : 0;
+    return color && color <= 0xffffff ? color : GetSysColor(COLOR_HIGHLIGHT);
+}
+
+std::vector<CProcNetPlugin::AppTrafficEntry> CProcNetPlugin::BuildAllApps(CHybridTrafficCollector::RemoteSnapshot* remotes) const
+{
+    auto snapshot = m_collector.GetSnapshot(remotes);
     std::vector<AppTrafficEntry> result;
     result.reserve(snapshot.size());
-    for (const auto& sample : snapshot)
+    for (auto& sample : snapshot)
     {
         AppTrafficEntry app;
-        app.exeName = sample.name;
-        app.exePath = sample.path;
-        app.identity = sample.identity;
+        app.exeName = std::move(sample.name);
+        app.exePath = std::move(sample.path);
+        app.identity = std::move(sample.identity);
         app.rxBytesPerSec = sample.rxPerSec;
         app.txBytesPerSec = sample.txPerSec;
         result.push_back(std::move(app));
@@ -286,6 +401,12 @@ std::vector<CProcNetPlugin::AppTrafficEntry> CProcNetPlugin::BuildHistoryApps(co
         result.push_back(std::move(entry));
     }
     return result;
+}
+
+CHistoryTrafficStore::IpTotals CProcNetPlugin::BuildHistoryIps(const CHistoryTrafficStore::DateTimeRange& range, const std::wstring& identity) const
+{
+    std::lock_guard<std::mutex> lock(m_historyMutex);
+    return m_historyStore.GetIpTotals(range, identity);
 }
 
 std::wstring CProcNetPlugin::BuildTotalsText(const CHistoryTrafficStore::DateTimeRange& range,
@@ -340,9 +461,14 @@ std::wstring CProcNetPlugin::BuildLiveNetworkText(CHistoryTrafficStore::DisplayL
 {
     std::lock_guard<std::mutex> lock(m_historyMutex);
     const auto& live = m_networkCollector.GetSnapshot();
-    std::wstring text = GetLocalizedText(language, { L"Network status: ", L"网卡状态: " });
-    text += NetworkStatus(live.status, language);
-    text += GetLocalizedText(language, { L"\r\nDownload: ", L"\r\n网卡下载: " });
+    std::wstring text;
+    if (live.status != CNetworkTrafficCollector::Status::Running)
+    {
+        text += GetLocalizedText(language, { L"Network status: ", L"网卡状态: " });
+        text += NetworkStatus(live.status, language);
+        text += L"\r\n";
+    }
+    text += GetLocalizedText(language, { L"Download: ", L"网卡下载: " });
     text += Utils::FormatRate(live.rxPerSec);
     text += GetLocalizedText(language, { L"   Upload: ", L"   网卡上传: " });
     text += Utils::FormatRate(live.txPerSec);
@@ -478,7 +604,26 @@ void CProcNetPlugin::SetPreferredRange(const CHistoryTrafficStore::DateTimeRange
 CHistoryTrafficStore::DisplayLanguage CProcNetPlugin::GetPreferredLanguage() const
 {
     std::lock_guard<std::mutex> lock(m_historyMutex);
-    return m_historyStore.GetPreferredLanguage();
+    const auto language = m_historyStore.GetPreferredLanguage();
+    return language == CHistoryTrafficStore::DisplayLanguage::FollowHost ? m_hostLanguage : language;
+}
+
+CHistoryTrafficStore::DisplayOptions CProcNetPlugin::GetDisplayOptions() const
+{
+    std::lock_guard<std::mutex> lock(m_historyMutex);
+    return m_historyStore.GetDisplayOptions();
+}
+
+CHistoryTrafficStore::WindowPlacement CProcNetPlugin::GetSavedPlacement(bool widget) const
+{
+    std::lock_guard<std::mutex> lock(m_historyMutex);
+    return m_historyStore.GetSavedPlacement(widget);
+}
+
+void CProcNetPlugin::SetSavedPlacement(bool widget, const CHistoryTrafficStore::WindowPlacement& placement)
+{
+    std::lock_guard<std::mutex> lock(m_historyMutex);
+    m_historyStore.SetSavedPlacement(widget, placement);
 }
 
 void CProcNetPlugin::SetPreferredLanguage(CHistoryTrafficStore::DisplayLanguage language)
@@ -508,24 +653,98 @@ void CProcNetPlugin::SetItemPair(CProcNetItem& down_item, CProcNetItem& up_item,
     up_item.SetValue(L"N/A");
 }
 
-std::wstring CProcNetPlugin::BuildTooltipText(const std::vector<AppTrafficEntry>& apps, int visible_count, bool english, const std::wstring& status_text)
+std::wstring CProcNetPlugin::BuildTooltipText(const std::vector<AppTrafficEntry>& apps, int rows,
+    CHistoryTrafficStore::DisplayLanguage language)
 {
-    const auto language = english ? CHistoryTrafficStore::DisplayLanguage::English : CHistoryTrafficStore::DisplayLanguage::Chinese;
-    std::wstring tooltip = GetLocalizedText(language, kTooltipTitle);
-    for (int i = 0; i < visible_count; ++i)
+    NONCLIENTMETRICSW metrics{ sizeof(metrics) };
+    const auto font = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)
+        ? CreateFontIndirectW(&metrics.lfStatusFont) : nullptr;
+    const auto dc = GetDC(nullptr);
+    const auto old_font = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+    const auto width = [dc](std::wstring_view text) {
+        SIZE size{};
+        GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &size);
+        return static_cast<int>(size.cx);
+    };
+    const int space = (std::max)(1, width(L"\u00a0"));
+    const int hair = (std::max)(1, width(L"\u200a"));
+    std::wstring header = L"\u00a0";
+    header += GetLocalizedText(language, kTooltipTitle);
+    const auto down_label = GetLocalizedText(language, kTooltipDown);
+    const auto up_label = GetLocalizedText(language, kTooltipUp);
+    const int rate_width = (std::max)({ width(L"999.9 MB/s"), width(L"1024 MB/s"), width(down_label), width(up_label) });
+    const int name_width = (std::max)(width(L"\u00a020. verge-mihomo.exe"), width(header));
+    const int down_right = name_width + space + rate_width;
+    const int up_right = down_right + space + rate_width;
+
+    // TrafficMonitor's native tooltip uses a proportional font and accepts only text.
+    const auto pad = [&](std::wstring& line, int right) {
+        const int gap = (std::max)(0, right - width(line));
+        line.append(gap / space, L'\u00a0');
+        line.append(gap % space / hair, L'\u200a');
+    };
+    const auto append_column = [&](std::wstring& line, int right, std::wstring_view value) {
+        pad(line, right - width(value));
+        line += value;
+    };
+
+    const auto rate_text = [&](std::uint64_t bytes) {
+        auto text = Utils::FormatRate(bytes);
+        // Keep the units and whole digits when a fractional part would widen the tooltip.
+        const auto dot = text.find(L'.');
+        if (dot != std::wstring::npos && width(text) > rate_width)
+        {
+            const auto end = text.find(L' ', dot);
+            if (end > dot + 2) text.erase(end - 1, 1);
+            if (width(text) > rate_width) text.erase(dot, text.find(L' ', dot) - dot);
+        }
+        return text;
+    };
+    append_column(header, down_right, down_label);
+    append_column(header, up_right, up_label);
+    // A nonbreaking space preserves the blank line when the host trims the tooltip.
+    std::wstring tooltip = L"\u00a0\n";
+    tooltip += header;
+    tooltip += L'\u00a0';
+    std::wstring line;
+    for (int i = 0; i < rows; ++i)
     {
-        tooltip += L"\n";
-        tooltip += std::to_wstring(i + 1);
-        tooltip += L". ";
-        tooltip += apps[static_cast<size_t>(i)].exeName;
-        tooltip += GetLocalizedText(language, kTooltipDown);
-        tooltip += Utils::FormatRate(apps[static_cast<size_t>(i)].rxBytesPerSec);
-        tooltip += GetLocalizedText(language, kTooltipUp);
-        tooltip += Utils::FormatRate(apps[static_cast<size_t>(i)].txBytesPerSec);
+        const auto* app = static_cast<size_t>(i) < apps.size() ? &apps[i] : nullptr;
+        line.assign(1, L'\u00a0');
+        line += std::to_wstring(i + 1);
+        line += L". ";
+        line += app ? std::wstring_view(app->exeName) : std::wstring_view(L"\u2014");
+        if (width(line) > name_width)
+        {
+            int fit{};
+            SIZE size{};
+            GetTextExtentExPointW(dc, line.c_str(), static_cast<int>(line.size()),
+                (std::max)(0, name_width - width(L"\u2026")), &fit, nullptr, &size);
+            if (fit && IS_HIGH_SURROGATE(line[fit - 1])) --fit;
+            line.resize(fit);
+            line += L'\u2026';
+        }
+        if (app)
+        {
+            append_column(line, down_right, rate_text(app->rxBytesPerSec));
+            append_column(line, up_right, rate_text(app->txBytesPerSec));
+        }
+        else
+        {
+            append_column(line, down_right, L"\u2014");
+            append_column(line, up_right, L"\u2014");
+        }
+        tooltip += L'\n';
+        for (const wchar_t ch : line)
+        {
+            if (ch == L'&') tooltip += L'&';
+            tooltip += ch;
+        }
+        tooltip += L'\u00a0';
     }
-    tooltip += GetLocalizedText(language, kTooltipMenuHint);
-    tooltip += GetLocalizedText(language, kTooltipStatus);
-    tooltip += status_text;
+    SelectObject(dc, old_font);
+    ReleaseDC(nullptr, dc);
+    if (font) DeleteObject(font);
     return tooltip;
 }
 
@@ -541,12 +760,12 @@ void CProcNetPlugin::UpdateDisplayText(const std::vector<AppTrafficEntry>& apps)
         const AppTrafficEntry* app = i < visible_count ? &apps[static_cast<size_t>(i)] : nullptr;
         SetItemPair(down_item, up_item, app, i, english);
     }
-
-    m_tooltip = BuildTooltipText(apps, visible_count, english, m_collector.GetStatusText());
 }
 
-void CProcNetPlugin::UpdateHistory()
+void CProcNetPlugin::UpdateHistory(bool flushIp)
 {
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
     const auto batch = m_collector.PeekPending();
     std::lock_guard<std::mutex> lock(m_historyMutex);
     // The independent collector tick owns adapter sampling, not host/UI requests.
@@ -577,6 +796,64 @@ void CProcNetPlugin::UpdateHistory()
     }
     // Also retry dirty checkpoints on idle ticks; process exit cannot call us.
     if (!m_historyStore.Checkpoint(true)) ++m_historyWriteFailures;
+    UpdateDiagnosticsLog();
+    m_historyStore.UpdateIpHistory(m_collector.TakeRemoteBytes(), now, flushIp);
+}
+
+void CProcNetPlugin::UpdateDiagnosticsLog()
+{
+    if (!m_historyInitialized) return;
+    const auto keep = m_historyStore.GetDisplayOptions().keepLogs;
+    if (!keep && m_startupLog.finished) { m_startupLog.lastWrite = 0; return; }
+
+    const auto d = m_collector.GetDiagnostics();
+    const auto issues = d.captureUncertainIntervals + d.commitFailures + m_historyWriteFailures;
+    const bool healthy = d.running && d.publications && !d.etw.queryError && (d.etw.clockType == 1 || d.etw.clockType == 2) &&
+        issues == m_startupLog.issues && m_historyStore.IsWriteHealthy() && m_networkStore.Healthy();
+    m_startupLog.issues = issues;
+    if (!m_startupLog.ShouldWrite(GetTickCount64(), healthy, keep)) return;
+
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    std::string line;
+    line.reserve(192);
+    for (auto ch : Utils::FormatDateTime(local, true)) line += static_cast<char>(ch);
+    line += healthy ? "\tOK" : "\tUNSTABLE";
+    const auto count = [&](const char* label, std::uint64_t value) {
+        line += label;
+        line += std::to_string(value);
+    };
+    count("\tetw=", d.etw.accepted);
+    count("\tquery=", d.etw.queryError);
+    count("\tlost=", d.etw.eventsLost + d.etw.realtimeBuffersLost);
+    count("\tparse=", d.etw.parseFailures + d.etw.endpointFailures);
+    count("\tcapture_gaps=", d.captureUncertainIntervals);
+    count("\twrite_failures=", m_historyWriteFailures + d.commitFailures);
+    line += "\r\n";
+    const auto path = m_historyStore.GetStorageDirectory() + L"\\traffic_diagnostics.log";
+    const auto previous = path + L".old";
+    const auto open = [&](bool append) {
+        return CreateFileW(path.c_str(), append ? FILE_APPEND_DATA | FILE_READ_ATTRIBUTES : GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    auto file = open(m_startupLog.opened);
+    if (file == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{};
+    if (!m_startupLog.opened)
+    {
+        m_startupLog.opened = true;
+        DeleteFileW(previous.c_str());
+    }
+    else if (GetFileSizeEx(file, &size) && size.QuadPart + static_cast<LONGLONG>(line.size()) > 512 * 1024)
+    {
+        CloseHandle(file);
+        if (!MoveFileExW(path.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
+        file = open(true);
+        if (file == INVALID_HANDLE_VALUE) return;
+    }
+    DWORD written{};
+    WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    CloseHandle(file);
 }
 
 void CProcNetPlugin::EnsureCollectorStarted()

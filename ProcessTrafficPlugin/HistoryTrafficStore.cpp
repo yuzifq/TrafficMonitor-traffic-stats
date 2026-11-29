@@ -46,8 +46,6 @@ void FoldCheckpointLine(std::uint64_t& hash, const std::wstring& line)
     hash *= 1099511628211ULL;
 }
 
-using ExportBucketMap = std::map<std::wstring, std::map<std::wstring, CHistoryTrafficStore::TrafficAmount>>;
-
 enum class SummaryKind
 {
     Day,
@@ -1162,154 +1160,8 @@ bool TryReadTmhMetadata(const std::filesystem::path& path, TmhMetadata& metadata
     return true;
 }
 
-bool ReadTmhRange(
-    const std::filesystem::path& path,
-    const SYSTEMTIME& range_start_time,
-    const SYSTEMTIME& range_end_time,
-    std::unordered_map<std::wstring, CHistoryTrafficStore::TrafficAmount>* totals_by_app,
-    ExportBucketMap* records_by_minute)
-{
-    TmhMetadata metadata{};
-    if (!TryReadTmhMetadata(path, metadata))
-    {
-        return false;
-    }
-
-    const auto range_start = SystemTimeValue(range_start_time);
-    const auto range_end = SystemTimeValue(range_end_time);
-    std::unordered_map<std::wstring, CHistoryTrafficStore::TrafficAmount> archive_totals;
-    ExportBucketMap archive_records;
-    std::ifstream input(path, std::ios::binary);
-    if (!input.is_open())
-    {
-        return false;
-    }
-
-    for (const auto& day : metadata.days)
-    {
-        SYSTEMTIME day_start{};
-        day_start.wYear = metadata.year;
-        day_start.wMonth = metadata.month;
-        day_start.wDay = day.day;
-        SYSTEMTIME day_end = day_start;
-        day_end.wHour = 23;
-        day_end.wMinute = 59;
-        if (SystemTimeValue(day_end) < range_start || SystemTimeValue(day_start) > range_end)
-        {
-            continue;
-        }
-
-        std::vector<unsigned char> data(static_cast<std::size_t>(day.dataLength));
-        input.clear();
-        input.seekg(static_cast<std::streamoff>(day.dataOffset), std::ios::beg);
-        input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        if (!input || CalculateCrc32(data.data(), data.size()) != day.crc32)
-        {
-            return false;
-        }
-
-        const auto* current = data.data();
-        const auto* end = current + data.size();
-        std::uint64_t minute_count = 0;
-        if (!ReadVarUInt(current, end, minute_count) || minute_count > 1440)
-        {
-            return false;
-        }
-
-        std::uint64_t minute = 0;
-        std::uint64_t parsed_records = 0;
-        std::uint64_t parsed_rx = 0;
-        std::uint64_t parsed_tx = 0;
-        for (std::uint64_t minute_index = 0; minute_index < minute_count; ++minute_index)
-        {
-            std::uint64_t minute_delta = 0;
-            std::uint64_t record_count = 0;
-            if (!ReadVarUInt(current, end, minute_delta) ||
-                !ReadVarUInt(current, end, record_count) ||
-                record_count > metadata.appNames.size())
-            {
-                return false;
-            }
-            minute = minute_index == 0 ? minute_delta : minute + minute_delta;
-            if (minute >= 1440)
-            {
-                return false;
-            }
-
-            SYSTEMTIME minute_time = day_start;
-            minute_time.wHour = static_cast<WORD>(minute / 60);
-            minute_time.wMinute = static_cast<WORD>(minute % 60);
-            const auto minute_value = SystemTimeValue(minute_time);
-            const bool selected = minute_value >= range_start && minute_value <= range_end;
-            for (std::uint64_t record_index = 0; record_index < record_count; ++record_index)
-            {
-                std::uint64_t app_id = 0;
-                std::uint64_t rx = 0;
-                std::uint64_t tx = 0;
-                if (!ReadVarUInt(current, end, app_id) ||
-                    !ReadVarUInt(current, end, rx) ||
-                    !ReadVarUInt(current, end, tx) ||
-                    app_id >= metadata.appNames.size())
-                {
-                    return false;
-                }
-                if (selected)
-                {
-                    const auto& app_name = metadata.appNames[static_cast<std::size_t>(app_id)];
-                    const auto amount = MakeAmount(rx, tx);
-                    if (totals_by_app != nullptr)
-                    {
-                        AddAmount(archive_totals[app_name], amount);
-                    }
-                    if (records_by_minute != nullptr)
-                    {
-                        const auto bucket_key = Utils::FormatDateTime(minute_time);
-                        AddAmount(archive_records[bucket_key][app_name], amount);
-                    }
-                }
-                parsed_rx += rx;
-                parsed_tx += tx;
-                ++parsed_records;
-            }
-        }
-        if (current != end || parsed_records != day.recordCount ||
-            parsed_rx != day.rxTotal || parsed_tx != day.txTotal)
-        {
-            return false;
-        }
-    }
-
-    if (totals_by_app != nullptr)
-    {
-        for (const auto& entry : archive_totals)
-        {
-            AddAmount((*totals_by_app)[entry.first], entry.second);
-        }
-    }
-    if (records_by_minute != nullptr)
-    {
-        for (const auto& bucket_entry : archive_records)
-        {
-            for (const auto& app_entry : bucket_entry.second)
-            {
-                AddAmount((*records_by_minute)[bucket_entry.first][app_entry.first], app_entry.second);
-            }
-        }
-    }
-    return true;
-}
-
-bool AddTmhRangeTotals(
-    const std::filesystem::path& path,
-    const SYSTEMTIME& range_start_time,
-    const SYSTEMTIME& range_end_time,
-    std::unordered_map<std::wstring, CHistoryTrafficStore::TrafficAmount>& totals_by_app)
-{
-    return ReadTmhRange(path, range_start_time, range_end_time, &totals_by_app, nullptr);
-}
-
 using TmhRecordCallback = std::function<bool(
-    const std::wstring& bucket_key,
+    const SYSTEMTIME& minute_time,
     const std::wstring& app_name,
     const CHistoryTrafficStore::TrafficAmount& amount)>;
 
@@ -1403,8 +1255,7 @@ bool StreamTmhRange(
                 }
                 if (selected)
                 {
-                    const auto bucket = Utils::FormatDateTime(minute_time);
-                    if (!callback(bucket, metadata.appNames[static_cast<std::size_t>(app_id)], MakeAmount(rx, tx)))
+                    if (!callback(minute_time, metadata.appNames[static_cast<std::size_t>(app_id)], MakeAmount(rx, tx)))
                     {
                         return false;
                     }
@@ -1423,13 +1274,26 @@ bool StreamTmhRange(
     return true;
 }
 
-bool AddTmhRangeRecords(
+bool AddTmhRangeTotals(
     const std::filesystem::path& path,
     const SYSTEMTIME& range_start_time,
     const SYSTEMTIME& range_end_time,
-    ExportBucketMap& records_by_minute)
+    std::unordered_map<std::wstring, CHistoryTrafficStore::TrafficAmount>& totals_by_app)
 {
-    return ReadTmhRange(path, range_start_time, range_end_time, nullptr, &records_by_minute);
+    // A late validation failure must leave the caller's totals intact.
+    std::unordered_map<std::wstring, CHistoryTrafficStore::TrafficAmount> archive_totals;
+    const bool valid = StreamTmhRange(path, range_start_time, range_end_time,
+        [&](const SYSTEMTIME&, const std::wstring& app_name, const CHistoryTrafficStore::TrafficAmount& amount) {
+            AddAmount(archive_totals[app_name], amount);
+            return true;
+        });
+    if (!valid) return false;
+
+    for (const auto& entry : archive_totals)
+    {
+        AddAmount(totals_by_app[entry.first], entry.second);
+    }
+    return true;
 }
 
 }
@@ -1473,6 +1337,10 @@ void CHistoryTrafficStore::Initialize(const std::wstring& base_dir)
     m_writeHealthy = true;
     m_currentDayHealthy = m_rangeHealthy = m_historyReadHealthy = true;
     m_engine = m_currentEngine = {};
+    m_ipMinutes = {};
+    m_ipPrunedDay.clear();
+    m_ipCutoffDay.clear();
+    m_ipDiskCache = {};
     InvalidateCaches();
 }
 
@@ -1480,6 +1348,240 @@ std::wstring CHistoryTrafficStore::GetStorageDirectory() const
 {
     const_cast<CHistoryTrafficStore*>(this)->EnsureLoaded();
     return m_baseDir;
+}
+
+namespace
+{
+bool PlainIpPath(const std::filesystem::path& path)
+{
+    const auto attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+std::filesystem::path IpDayDirectory(std::filesystem::path root, const std::wstring& day, bool create = false)
+{
+    for (const auto& part : { day.substr(0, 4), day.substr(5, 2), day.substr(8, 2) })
+    {
+        root /= part;
+        if (create)
+        {
+            std::error_code error;
+            std::filesystem::create_directory(root, error);
+            if (error) return {};
+        }
+        if (!PlainIpPath(root)) return {};
+    }
+    return root;
+}
+
+bool IsIpMinuteName(const std::wstring& name)
+{
+    return name.size() == 5 && name[2] == L'-' && name[0] >= L'0' && name[1] >= L'0' && name[1] <= L'9' &&
+        name[3] >= L'0' && name[3] <= L'5' && name[4] >= L'0' && name[4] <= L'9' && name.compare(0, 2, L"23") <= 0;
+}
+
+std::wstring IpNestedDate(const std::filesystem::path& day)
+{
+    const auto month = day.parent_path();
+    return month.parent_path().filename().wstring() + L'-' + month.filename().wstring() + L'-' + day.filename().wstring();
+}
+
+void PruneIpFiles(const std::filesystem::path& root, const std::wstring& cutoff)
+{
+    if (!PlainIpPath(root)) return;
+    std::error_code error;
+    for (std::filesystem::recursive_directory_iterator file(root, error), end; !error && file != end; file.increment(error))
+    {
+        const auto& path = file->path();
+        const auto depth = file.depth();
+        if (file->is_directory(error))
+        {
+            const auto name = path.filename().wstring();
+            SYSTEMTIME date{};
+            if (depth >= 3 || !PlainIpPath(path) || name.size() != (depth ? 2 : 4) || name.find_first_not_of(L"0123456789") != std::wstring::npos ||
+                (depth == 2 && (IpNestedDate(path) >= cutoff || !TryParseDateKey(IpNestedDate(path), date))))
+                file.disable_recursion_pending();
+            continue;
+        }
+        if (depth == 3 && path.extension() == L".tsv" && IsIpMinuteName(path.stem().wstring()) && PlainIpPath(path))
+        {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    }
+}
+
+void AddIpFields(std::wstring_view fields, CHistoryTrafficStore::IpTotals& totals)
+{
+    const auto tab = fields.find(L'\t');
+    if (!tab || tab > 45) return;
+    const auto divider = fields.find(L'\t', tab + 1);
+    if (divider == std::wstring_view::npos) return;
+    CHistoryTrafficStore::TrafficAmount amount{};
+    if (TryParseStoredAppId(fields.substr(tab + 1, divider - tab - 1), amount.rxBytes) &&
+        TryParseStoredAppId(fields.substr(divider + 1), amount.txBytes))
+        AddAmount(totals[std::wstring(fields.substr(0, tab))], amount);
+}
+
+std::wstring IpAppId(const std::wstring& identity)
+{
+    // Independent of the ordinary history dictionary, which migrations may renumber.
+    const auto key = SanitizeTsvField(identity);
+    return FormatStoredAppId(HashBytes(key.data(), key.size() * sizeof(wchar_t)));
+}
+
+bool AppendIpMinute(const std::filesystem::path& path, const std::string& block)
+{
+    ManagedFile file;
+    file.value = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION info{};
+    LARGE_INTEGER size{}, zero{};
+    if (file.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file.value, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        !SetFilePointerEx(file.value, zero, &size, FILE_END)) return false;
+    char tail = '\n';
+    if (size.QuadPart && !ReadBytesAt(file.value, size.QuadPart - 1, &tail, 1)) return false;
+    // A crash-truncated row must never absorb the next minute's first row.
+    if ((tail == '\n' || WriteBytes(file.value, "\t!\n", 3)) &&
+        WriteBytes(file.value, block.data(), block.size()) && FlushFileBuffers(file.value)) return true;
+    if (SetFilePointerEx(file.value, size, nullptr, FILE_BEGIN)) SetEndOfFile(file.value);
+    return false;
+}
+}
+
+void CHistoryTrafficStore::UpdateIpHistory(const Traffic::RemoteAmounts& bytes, const SYSTEMTIME& now, bool flush)
+{
+    if (!m_loaded || m_baseDir.empty()) return;
+    const auto root = std::filesystem::path(m_baseDir) / L"ip_traffic_history";
+    const auto minute = FormatMinuteTime(now);
+    const auto day = GetDateKeyFromMinuteKey(minute);
+    if (day != m_ipPrunedDay)
+    {
+        m_ipPrunedDay = day;
+        SYSTEMTIME oldest = now;
+        AddDays(oldest, -29);
+        m_ipCutoffDay = FormatDateKey(oldest);
+        PruneIpFiles(root, m_ipCutoffDay);
+    }
+    if (!bytes.empty())
+    {
+        auto bucket = std::find_if(m_ipMinutes.begin(), m_ipMinutes.end(), [&](const auto& value) { return value.key == minute; });
+        if (bucket == m_ipMinutes.end())
+        {
+            bucket = std::min_element(m_ipMinutes.begin(), m_ipMinutes.end(),
+                [](const auto& left, const auto& right) { return left.key < right.key; });
+            bucket->apps.clear();
+            bucket->key = minute;
+        }
+        for (const auto& app : bytes)
+        {
+            auto& totals = bucket->apps[app.first];
+            for (const auto& remote : app.second)
+            {
+                auto address = Utils::FormatRemoteAddress(remote);
+                if (totals.size() >= 64 && !totals.count(address)) address = L"*";
+                AddAmount(totals[address], { remote.rx, remote.tx });
+            }
+        }
+    }
+    // Isolate write failures from ordinary history and bound buffered IP data.
+    for (auto& bucket : m_ipMinutes)
+    {
+        if (bucket.key.empty() || (!flush && bucket.key == minute)) continue;
+        const auto date = GetDateKeyFromMinuteKey(bucket.key);
+        if (date < m_ipCutoffDay) { bucket = {}; continue; }
+        std::error_code error;
+        std::filesystem::create_directories(root, error);
+        if (error || !PlainIpPath(root)) return;
+        const auto directory = IpDayDirectory(root, date, true);
+        if (directory.empty()) continue;
+        auto time = GetTimeKeyFromMinuteKey(bucket.key);
+        time[2] = L'-';
+        std::string block;
+        for (const auto& app : bucket.apps)
+        {
+            const auto id = IpAppId(app.first);
+            for (const auto& ip : app.second)
+                block += WideToUtf8(id + L'\t' + ip.first + L'\t' +
+                    FormatStoredAppId(ip.second.rxBytes) + L'\t' + FormatStoredAppId(ip.second.txBytes)) + '\n';
+        }
+        if (block.empty() || AppendIpMinute(directory / (time + L".tsv"), block))
+        {
+            auto& cache = m_ipDiskCache;
+            if (bucket.key >= cache.start && bucket.key <= cache.end)
+            {
+                const auto app = bucket.apps.find(cache.identity);
+                if (app != bucket.apps.end())
+                    for (const auto& ip : app->second) AddAmount(cache.totals[ip.first], ip.second);
+            }
+            bucket = {};
+        }
+    }
+}
+
+CHistoryTrafficStore::IpTotals CHistoryTrafficStore::GetIpTotals(const DateTimeRange& range, const std::wstring& identity) const
+{
+    IpTotals totals;
+    if (identity.empty() || !m_loaded) return totals;
+    auto period = NormalizeRange(range);
+    SYSTEMTIME today{}, oldest{};
+    GetLocalTime(&today);
+    oldest = today;
+    AddDays(oldest, -29);
+    const auto cutoff = FormatDateKey(oldest);
+    const auto start = (std::max)(FormatMinuteTime(period.start), cutoff + L" 00:00");
+    const auto end = (std::min)(FormatMinuteTime(period.end), FormatDateKey(today) + L" 23:59");
+    if (start > end) return totals;
+    // Cache only completed disk data; live minute bytes are added after each lookup.
+    auto& cache = m_ipDiskCache;
+    if (cache.identity != identity || cache.start != start || end < cache.end)
+    {
+        cache.identity = identity;
+        cache.start = start;
+        cache.end.clear();
+        cache.totals.clear();
+    }
+    const auto root = std::filesystem::path(m_baseDir) / L"ip_traffic_history";
+    if (end != cache.end && PlainIpPath(root))
+    {
+        const auto prefix = WideToUtf8(IpAppId(identity)) + '\t';
+        SYSTEMTIME date{};
+        TryParseDateKey((std::max)(start, cache.end).substr(0, 10), date);
+        const auto last_day = end.substr(0, 10);
+        for (auto day = FormatDateKey(date); day <= last_day; day = FormatDateKey(date))
+        {
+            const auto directory = IpDayDirectory(root, day);
+            if (!directory.empty())
+            {
+                std::error_code error;
+                for (std::filesystem::directory_iterator entry(directory, error), past; !error && entry != past; entry.increment(error))
+                {
+                    auto time = entry->path().stem().wstring();
+                    if (!IsIpMinuteName(time) || entry->path().extension() != L".tsv" || !PlainIpPath(entry->path())) continue;
+                    time[2] = L':';
+                    const auto key = day + L" " + time;
+                    if (key < start || key <= cache.end || key > end) continue;
+                    std::ifstream input(entry->path(), std::ios::binary);
+                    std::string row;
+                    while (std::getline(input, row) && !input.eof())
+                        if (row.compare(0, prefix.size(), prefix) == 0)
+                            AddIpFields(Utf8ToWide(row.substr(prefix.size())), cache.totals);
+                }
+            }
+            if (!AddDays(date, 1)) break;
+        }
+    }
+    cache.end = end;
+    totals = cache.totals;
+    for (const auto& minute : m_ipMinutes)
+    {
+        if (minute.key < start || minute.key > end) continue;
+        const auto app_total = minute.apps.find(identity);
+        if (app_total != minute.apps.end())
+            for (const auto& ip : app_total->second) AddAmount(totals[ip.first], ip.second);
+    }
+    return totals;
 }
 
 bool CHistoryTrafficStore::Update(const std::vector<AppTotalEntry>& apps)
@@ -1888,6 +1990,7 @@ std::vector<CHistoryTrafficStore::AppTotalEntry> CHistoryTrafficStore::GetRangeA
         if (entry.first.rfind(L"v2:", 0) == 0)
         {
             item.identity = entry.first.substr(3);
+            if (item.exePath.empty() && item.identity.rfind(L"path:", 0) == 0) item.exePath = item.identity.substr(5);
             item.appName = DisplayAppName(entry.first, item.exePath);
         }
         item.rxTotalBytes = entry.second.rxBytes;
@@ -2136,8 +2239,8 @@ bool CHistoryTrafficStore::ExportRange(
                     (FormatDateKey(cursor).substr(0, 7) + L".tmh");
                 if (std::filesystem::exists(tmh_path) &&
                     !StreamTmhRange(tmh_path, day_range.start, day_range.end,
-                        [&](const std::wstring& bucket_key, const std::wstring& app_name, const TrafficAmount& amount) {
-                            return write_record(bucket_key, app_name, amount);
+                        [&](const SYSTEMTIME& minute, const std::wstring& app_name, const TrafficAmount& amount) {
+                            return write_record(Utils::FormatDateTime(minute), app_name, amount);
                         }))
                 {
                     error_message = L"An archived history file is invalid: " + tmh_path.wstring();
@@ -2215,22 +2318,78 @@ void CHistoryTrafficStore::SetPreferredRange(const DateTimeRange& range)
 
 CHistoryTrafficStore::DisplayLanguage CHistoryTrafficStore::GetPreferredLanguage() const
 {
-    const_cast<CHistoryTrafficStore*>(this)->EnsureLoaded();
-    return m_preferredLanguage;
+    return GetDisplayOptions().language;
 }
 
 void CHistoryTrafficStore::SetPreferredLanguage(DisplayLanguage language)
 {
-    EnsureLoaded();
-    if (!m_loaded) return;
-    if (m_preferredLanguage == language)
-    {
-        return;
-    }
+    auto options = GetDisplayOptions();
+    options.language = language;
+    SetDisplayOptions(options);
+}
 
-    m_preferredLanguage = language;
+CHistoryTrafficStore::DisplayOptions CHistoryTrafficStore::GetDisplayOptions() const
+{
+    const_cast<CHistoryTrafficStore*>(this)->EnsureLoaded();
+    return m_displayOptions;
+}
+
+bool CHistoryTrafficStore::SetDisplayOptions(const DisplayOptions& options)
+{
+    EnsureLoaded();
+    if (!m_loaded || options.rows < kMinTooltipRows || options.rows > kMaxTooltipRows ||
+        options.widgetTransparency < 0 || options.widgetTransparency > kMaxWidgetTransparency) return false;
+    if (m_displayOptions == options) return true;
+
+    const auto previous = m_displayOptions;
+    m_displayOptions = options;
+    m_stateDirty = true;
+    if (Checkpoint(true)) return true;
+    m_displayOptions = previous;
+    m_stateDirty = true;
+    return false;
+}
+
+CHistoryTrafficStore::WindowPlacement CHistoryTrafficStore::GetSavedPlacement(bool widget) const
+{
+    const_cast<CHistoryTrafficStore*>(this)->EnsureLoaded();
+    return m_savedPlacements[widget];
+}
+
+void CHistoryTrafficStore::SetSavedPlacement(bool widget, const WindowPlacement& placement)
+{
+    EnsureLoaded();
+    if (!m_loaded || IsRectEmpty(&placement.normal)) return;
+    auto& stored = m_savedPlacements[widget];
+    if (EqualRect(&stored.normal, &placement.normal) && stored.flags == placement.flags &&
+        stored.quickRange == placement.quickRange) return;
+    stored = placement;
     m_stateDirty = true;
     Checkpoint(true);
+}
+
+void CHistoryTrafficStore::ImportWindowPlacements()
+{
+    const auto path = m_baseDir + L"\\traffic_ui.ini";
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    WindowPlacement detail{};
+    POINT widget{};
+    const bool has_detail = GetPrivateProfileStructW(L"Layout", L"Details", &detail, sizeof(detail), path.c_str()) &&
+        !IsRectEmpty(&detail.normal);
+    const bool has_widget = GetPrivateProfileStructW(L"Layout", L"Widget", &widget, sizeof(widget), path.c_str()) &&
+        widget.x < LONG_MAX && widget.y < LONG_MAX;
+    if (!has_detail && !has_widget) return;
+    if (has_detail && IsRectEmpty(&m_savedPlacements[0].normal))
+    {
+        m_savedPlacements[0] = detail;
+        m_stateDirty = true;
+    }
+    if (has_widget && IsRectEmpty(&m_savedPlacements[1].normal))
+    {
+        m_savedPlacements[1].normal = { widget.x, widget.y, widget.x + 1, widget.y + 1 };
+        m_stateDirty = true;
+    }
+    if (Checkpoint(true)) DeleteFileW(path.c_str());
 }
 
 bool CHistoryTrafficStore::RequiresAppDictionary() const
@@ -2282,6 +2441,7 @@ void CHistoryTrafficStore::EnsureLoaded()
     Load();
     m_loaded = !m_checkpointBlocked;
     if (!m_loaded) m_writeHealthy = false;
+    else ImportWindowPlacements();
 }
 
 bool CHistoryTrafficStore::EnsureCompletedSummaries()
@@ -3437,7 +3597,8 @@ bool CHistoryTrafficStore::LoadState()
     m_pathByApp.clear();
     InvalidateRangeCache();
     m_preferredRange = GetDefaultRange();
-    m_preferredLanguage = DisplayLanguage::English;
+    m_displayOptions = {};
+    m_savedPlacements[0] = m_savedPlacements[1] = {};
     m_historyMigrationFormat = 0;
     m_allTimeRecoveryFormat = 0;
     m_hasPersistedAllTime = false;
@@ -3492,15 +3653,83 @@ bool CHistoryTrafficStore::LoadState()
 
         if (type == L"language")
         {
-            std::wstring value_text;
-            if (ReadTabField(stream, value_text))
+            std::wstring text;
+            std::uint64_t value{};
+            if (ReadTabField(stream, text) && TryParseUInt64(text, value) &&
+                value <= static_cast<unsigned>(DisplayLanguage::FollowHost)) m_displayOptions.language = static_cast<DisplayLanguage>(value);
+            continue;
+        }
+        if (type == L"tooltip_rows")
+        {
+            std::wstring text;
+            std::uint64_t rows{};
+            if (ReadTabField(stream, text) && TryParseUInt64(text, rows) &&
+                rows >= kMinTooltipRows && rows <= kMaxTooltipRows) m_displayOptions.rows = static_cast<int>(rows);
+            continue;
+        }
+        if (type == L"original_names")
+        {
+            std::wstring value;
+            m_displayOptions.originalNames = ReadTabField(stream, value) && value == L"1";
+            continue;
+        }
+        if (type == L"show_tooltip")
+        {
+            std::wstring value;
+            m_displayOptions.showTooltip = !ReadTabField(stream, value) || value != L"0";
+            continue;
+        }
+        if (type == L"keep_logs")
+        {
+            std::wstring value;
+            m_displayOptions.keepLogs = ReadTabField(stream, value) && value == L"1";
+            continue;
+        }
+        if (type == L"hide_anonymous_pids")
+        {
+            std::wstring value;
+            m_displayOptions.hideAnonymousPids = !ReadTabField(stream, value) || value != L"0";
+            continue;
+        }
+        if (type == L"show_widget")
+        {
+            std::wstring value;
+            m_displayOptions.showWidget = !ReadTabField(stream, value) || value != L"0";
+            continue;
+        }
+        if (type == L"widget_topmost")
+        {
+            std::wstring value;
+            m_displayOptions.widgetTopmost = !ReadTabField(stream, value) || value != L"0";
+            continue;
+        }
+        if (type == L"widget_transparency")
+        {
+            std::wstring text;
+            std::uint64_t value{};
+            if (ReadTabField(stream, text) && TryParseUInt64(text, value) && value <= kMaxWidgetTransparency)
+                m_displayOptions.widgetTransparency = static_cast<int>(value);
+            continue;
+        }
+        if (type == L"detail_placement" || type == L"widget_placement")
+        {
+            LONG fields[6]{};
+            bool valid = true;
+            std::wstring field;
+            for (auto& value : fields)
             {
-                const int value = _wtoi(value_text.c_str());
-                if (value >= static_cast<int>(DisplayLanguage::English) && value <= static_cast<int>(DisplayLanguage::Chinese))
-                {
-                    m_preferredLanguage = static_cast<DisplayLanguage>(value);
-                }
+                if (!ReadTabField(stream, field)) { valid = false; break; }
+                const std::wstring_view text(field);
+                const bool negative = !text.empty() && text.front() == L'-';
+                std::uint64_t magnitude{};
+                if (!TryParseUInt64(text.substr(negative), magnitude) || magnitude > LONG_MAX + std::uint64_t(negative))
+                { valid = false; break; }
+                const auto number = static_cast<std::int64_t>(magnitude);
+                value = static_cast<LONG>(negative ? -number : number);
             }
+            const RECT bounds{ fields[0], fields[1], fields[2], fields[3] };
+            if (valid && !IsRectEmpty(&bounds) && fields[4] >= 0)
+                m_savedPlacements[type == L"widget_placement"] = { bounds, static_cast<DWORD>(fields[4]), fields[5] };
             continue;
         }
         if (type == L"engine_start")
@@ -3623,7 +3852,30 @@ bool CHistoryTrafficStore::SaveState() const
     {
         write(L"all_time_recovery_format\t" + std::to_wstring(m_allTimeRecoveryFormat));
     }
-    write(L"language\t" + std::to_wstring(static_cast<int>(m_preferredLanguage)));
+    write(L"language\t" + std::to_wstring(static_cast<int>(m_displayOptions.language)));
+    write(L"tooltip_rows\t" + std::to_wstring(m_displayOptions.rows));
+    if (m_displayOptions.originalNames) write(L"original_names\t1");
+    if (!m_displayOptions.showTooltip) write(L"show_tooltip\t0");
+    if (m_displayOptions.keepLogs) write(L"keep_logs\t1");
+    if (!m_displayOptions.hideAnonymousPids) write(L"hide_anonymous_pids\t0");
+    if (!m_displayOptions.showWidget) write(L"show_widget\t0");
+    if (!m_displayOptions.widgetTopmost) write(L"widget_topmost\t0");
+    if (m_displayOptions.widgetTransparency)
+        write(L"widget_transparency\t" + std::to_wstring(m_displayOptions.widgetTransparency));
+    for (const bool widget : { false, true })
+    {
+        const auto& placement = m_savedPlacements[widget];
+        const auto& bounds = placement.normal;
+        if (IsRectEmpty(&bounds)) continue;
+        std::wstring fields = widget ? L"widget_placement" : L"detail_placement";
+        for (const LONG value : { bounds.left, bounds.top, bounds.right, bounds.bottom,
+            static_cast<LONG>(placement.flags), static_cast<LONG>(placement.quickRange) })
+        {
+            fields += L'\t';
+            fields += std::to_wstring(value);
+        }
+        write(fields);
+    }
     write(L"range_start\t" + FormatMinuteTime(normalized.start));
     write(L"range_end\t" + FormatMinuteTime(normalized.end));
     if (m_allTimeCacheValid)

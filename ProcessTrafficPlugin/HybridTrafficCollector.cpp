@@ -224,6 +224,10 @@ void CHybridTrafficCollector::ProcessRaw(std::map<Traffic::ConnectionKey, Raw>& 
             m_diagnostics.unknownTx += delta.tx;
         }
         Accumulate(delta);
+        // Classic UDP receive events put the local socket in the destination fields.
+        const bool udp = key.protocol == 17;
+        if (udp) AccumulateRemote(delta.identity, key.family, key.local, delta.rx, 0);
+        AccumulateRemote(delta.identity, key.family, key.remote, udp ? 0 : delta.rx, delta.tx);
         if (value.closed && !overflow) m_flows.erase(key);
     }
     for (auto it = m_flows.begin(); it != m_flows.end();)
@@ -283,8 +287,42 @@ void CHybridTrafficCollector::DrainSources()
         delta.path = slice.owner.path; delta.rx = slice.rx; delta.tx = slice.tx;
         delta.start = slice.start; delta.end = slice.end; delta.source = slice.source; delta.confidence = slice.confidence;
         Accumulate(delta);
+        AccumulateRemote(delta.identity, slice.key.family, slice.key.remote, delta.rx, delta.tx);
     }
     m_diagnostics.sources = m_sources.GetDiagnostics();
+}
+
+void CHybridTrafficCollector::AccumulateRemote(const std::wstring& identity, unsigned char family,
+    std::array<unsigned char, 16> address, U64 rx, U64 tx)
+{
+    if ((!rx && !tx) || (family != 4 && family != 6) || address == decltype(address){}) return;
+    if (family == 6)
+    {
+        constexpr std::array<unsigned char, 12> mapped{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255 };
+        if (std::equal(mapped.begin(), mapped.end(), address.begin()))
+        {
+            address = { address[12], address[13], address[14], address[15] };
+            family = 4;
+        }
+    }
+    auto& rates = m_currentRemotes[identity];
+    for (auto& rate : rates)
+    {
+        if (rate.family == family && rate.address == address)
+        {
+            rate.rx += rx;
+            rate.tx += tx;
+            return;
+        }
+    }
+    constexpr size_t max_addresses = 32;
+    if (rates.size() < max_addresses) rates.push_back({ address, rx, tx, family });
+    else if (rates.size() == max_addresses) rates.push_back({ {}, rx, tx, 0 });
+    else
+    {
+        rates.back().rx += rx;
+        rates.back().tx += tx;
+    }
 }
 
 void CHybridTrafficCollector::Publish(U64 now)
@@ -300,6 +338,15 @@ void CHybridTrafficCollector::Publish(U64 now)
         m_snapshot.push_back(std::move(snapshot));
     }
     m_current.clear();
+    if (m_commitSink) m_historyRemotes = m_currentRemotes;
+    for (auto& entry : m_currentRemotes)
+        for (auto& rate : entry.second)
+        {
+            rate.rx = rate.rx * 10000000ULL / elapsed;
+            rate.tx = rate.tx * 10000000ULL / elapsed;
+        }
+    m_snapshotRemotes = m_currentRemotes.empty() ? nullptr : std::make_shared<RemoteRates>(std::move(m_currentRemotes));
+    m_currentRemotes.clear();
     m_lastPublish = now;
     m_lastPublishTick = tick;
     ++m_diagnostics.publications;
@@ -359,10 +406,19 @@ void CHybridTrafficCollector::Run()
     }
 }
 
-std::vector<CHybridTrafficCollector::AppSnapshot> CHybridTrafficCollector::GetSnapshot() const
+std::vector<CHybridTrafficCollector::AppSnapshot> CHybridTrafficCollector::GetSnapshot(RemoteSnapshot* remotes) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (remotes) *remotes = m_snapshotRemotes;
     return m_snapshot;
+}
+
+CHybridTrafficCollector::RemoteRates CHybridTrafficCollector::TakeRemoteBytes()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    RemoteRates result;
+    result.swap(m_historyRemotes);
+    return result;
 }
 
 CHybridTrafficCollector::Batch CHybridTrafficCollector::PeekPending()

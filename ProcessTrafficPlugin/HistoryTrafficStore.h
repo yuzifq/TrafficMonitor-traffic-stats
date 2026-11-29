@@ -16,12 +16,44 @@ public:
     {
         English,
         Chinese,
+        FollowHost,
+    };
+
+    static constexpr int kMinTooltipRows = 3;
+    static constexpr int kMaxTooltipRows = 20;
+    static constexpr int kMaxWidgetTransparency = 100;
+    struct DisplayOptions
+    {
+        DisplayLanguage language{ DisplayLanguage::FollowHost };
+        int rows{ kMinTooltipRows };
+        bool originalNames{};
+        bool showTooltip{ true };
+        bool keepLogs{};
+        bool hideAnonymousPids{ true };
+        bool showWidget{ true };
+        bool widgetTopmost{ true };
+        int widgetTransparency{};
+
+        bool operator==(const DisplayOptions& other) const
+        {
+            return language == other.language && rows == other.rows &&
+                originalNames == other.originalNames && showTooltip == other.showTooltip && keepLogs == other.keepLogs &&
+                hideAnonymousPids == other.hideAnonymousPids && showWidget == other.showWidget &&
+                widgetTopmost == other.widgetTopmost && widgetTransparency == other.widgetTransparency;
+        }
     };
 
     struct DateTimeRange
     {
         SYSTEMTIME start{};
         SYSTEMTIME end{};
+    };
+
+    struct WindowPlacement
+    {
+        RECT normal{};
+        DWORD flags{};
+        int quickRange{};
     };
 
     struct AppTotalEntry
@@ -41,6 +73,9 @@ public:
         std::uint64_t rxBytes{};
         std::uint64_t txBytes{};
     };
+    using IpTotals = std::map<std::wstring, TrafficAmount>;
+    void UpdateIpHistory(const Traffic::RemoteAmounts& bytes, const SYSTEMTIME& now, bool flush = false);
+    IpTotals GetIpTotals(const DateTimeRange& range, const std::wstring& identity) const;
     struct EngineMetadata
     {
         std::uint64_t cutover{}, firstEvent{}, lastEvent{}, minutes{};
@@ -65,6 +100,10 @@ public:
     void SetPreferredRange(const DateTimeRange& range);
     DisplayLanguage GetPreferredLanguage() const;
     void SetPreferredLanguage(DisplayLanguage language);
+    DisplayOptions GetDisplayOptions() const;
+    bool SetDisplayOptions(const DisplayOptions& options);
+    WindowPlacement GetSavedPlacement(bool widget) const;
+    void SetSavedPlacement(bool widget, const WindowPlacement& placement);
 
 private:
     using BucketAppMap = std::unordered_map<std::wstring, TrafficAmount>;
@@ -97,6 +136,19 @@ private:
     void ClearCheckpoint() const;
     bool LoadState();
     bool SaveState() const;
+    void ImportWindowPlacements();
+    struct IpMinute
+    {
+        std::wstring key;
+        std::map<std::wstring, IpTotals> apps;
+    };
+    std::array<IpMinute, 3> m_ipMinutes;
+    std::wstring m_ipPrunedDay, m_ipCutoffDay;
+    mutable struct IpDiskCache
+    {
+        std::wstring identity, start, end;
+        IpTotals totals;
+    } m_ipDiskCache;
 
     static DateTimeRange GetDefaultRange();
     static DateTimeRange NormalizeRange(const DateTimeRange& range);
@@ -136,7 +188,8 @@ private:
     std::uint64_t m_nextAppId{ 1 };
     std::unordered_map<std::wstring, std::wstring> m_pathByApp;
     DateTimeRange m_preferredRange{};
-    DisplayLanguage m_preferredLanguage{ DisplayLanguage::English };
+    DisplayOptions m_displayOptions;
+    WindowPlacement m_savedPlacements[2]{};
     int m_historyMigrationFormat{};
     int m_allTimeRecoveryFormat{};
     mutable bool m_rangeCacheValid{ false };
