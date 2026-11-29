@@ -2,106 +2,76 @@
 
 [简体中文](./README.md) | English
 
-A TrafficMonitor plugin for monitoring **per-process network traffic** in real time and in accumulated history.
+Which app is using your bandwidth? `ProcessTrafficPlugin` is a third-party plugin for [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor). See per-process download and upload rates on your desktop, expand a process to inspect remote IP addresses, or compare process and adapter traffic over a selected period.
 
-This project is a third-party plugin for [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor).  
-It is not part of the official TrafficMonitor project.
+**[Download for Windows x64 (Releases)](https://github.com/Yuzifq/TrafficMonitor-traffic-stats/releases)** · [Installation](#install) · [Upgrading](#upgrade) · [FAQ](#faq)
 
-## Features
+<img src="./docs/images/widget-en.png" width="336" alt="Pinned desktop widget showing adapter speeds and download and upload rates for three processes">
 
-- Real-time upload and download statistics for each process
-- Independent adapter speeds and minute history, with automatic or fixed adapter selection
-- Supports cumulative historical traffic statistics by time period
-- Detailed traffic window with process icons
-- English / Chinese interface support
-- Preference persistence across restarts
+<details>
+<summary>Preview the details window with IPv4 and IPv6 traffic expanded (sample data)</summary>
 
-## Requirements
+![A browser process expanded to show two remote IP addresses and their individual download and upload rates](./docs/images/details-en.png)
 
-- TrafficMonitor with plugin API version `7`
-- Windows x64
-- Visual Studio or Build Tools with the MSVC v145 toolset and Windows SDK
-- Build target: `Release | x64`
+</details>
 
-## Installation
+<a id="install"></a>
+## Installation and first use
 
-1. Build the project successfully.
-2. Copy `ProcessTrafficPlugin.dll` into the `plugins` directory.
-3. Start TrafficMonitor **as Administrator**.
-4. Open the plugin manager and confirm that the plugin is loaded.
+1. Use Windows x64 and a version of TrafficMonitor that supports plugin API `7`. Download the prebuilt plugin from Releases above. **Visual Studio is not required.**
+2. Exit TrafficMonitor. Place the plugin DLL from the release package in the `plugins/` folder beside `TrafficMonitor.exe`. When updating, replace the old DLL so that only one copy of the plugin is installed. If you have legacy history, see [Upgrading](#upgrade) first.
+3. Start TrafficMonitor **as administrator** and confirm the plugin is loaded in the plugin manager. On first use, the desktop widget is visible and stays on top.
+4. Select **Open traffic details** on the widget. Alternatively, right-click the plugin in TrafficMonitor’s plugin manager and choose **Traffic Details**. Select **Options** in the details window to choose an adapter, change the language, or adjust the display.
 
-For an upgrade with existing data, back up and exit TrafficMonitor. Place `HistoryTrafficTool` in the host directory or a subdirectory, then run its `UpdateTrafficHistory.cmd`. The tool detects the format and relocates plugin history, state and caches to `history/` beside the host; official history files stay in place. Keep the host closed until completion. If both locations contain data, retain both copies and resolve the conflict without overwriting them.
+## Everyday use
 
-## Download
+| To… | Do this |
+| --- | --- |
+| Watch the desktop rankings | In **Plugin Options**, choose 3 to 20 rows by typing a number, using the stepper, or scrolling the mouse wheel. Drag the title bar to move the widget, toggle always-on-top, or close it. While the widget is open, the host tooltip omits the plugin rankings; closing it restores your previous tooltip setting. |
+| Show just the widget text | The transparency button toggles between 0% and 100%; use Options for values in between. Above 50%, the widget hides the adapter speed row and uses larger, bold text without resizing. At 100%, unused rows show no placeholders. |
+| Inspect remote IP addresses | Click the arrow at the left of a process row to expand its IPv4 and IPv6 traffic. Right-click a field to copy its value or the whole row. Expanding a live entry pauses the display; expanding a history entry does not. |
+| Review or export history | Open **Total traffic**. The first visit shows today from 00:00 to now. Choose a day, week, month, year, or custom range; use **Pause** and **Resume** to control refresh. The window remembers the range and refresh state when reopened. Collapsing the summary leaves **Details** and **Export** available. Choose process or adapter history when exporting. |
+| Change names, language, or adapter | App labels prefer shortcut names or program descriptions; you can switch back to raw process names. The UI follows TrafficMonitor’s language by default, or you can select English or Chinese. Use automatic or fixed adapter selection. Hiding anonymous PID rows does not change totals. |
 
-If you do not want to build the plugin yourself, you can download the prebuilt package from the [Releases](../../releases) page.
+<a id="upgrade"></a>
+## History and upgrades
 
-## Notes
+Plugin data lives in `history/` beside `TrafficMonitor.exe`. To back it up, exit TrafficMonitor and copy the entire directory.
 
-- This plugin relies on **ETW (Event Tracing for Windows)** to collect per-process traffic data.
-- In many cases, TrafficMonitor must be started with **administrator privileges**; otherwise traffic collection may fail and you may see errors such as `StartTrace failed`.
-- Local loopback traffic (`127.0.0.0/8`, `::1`, and the corresponding IPv4-mapped addresses) is excluded so that local forwarding by proxies, ADB, and similar programs does not count as upload or download.
-- Per-process statistics cover TCP/UDP network activity, including virtual adapters and tunnels. Their sum is not guaranteed to match the physical adapter selected in TrafficMonitor. Compare traffic increments over the same time interval.
-- Filtering applies to newly collected data only. Existing history does not contain connection addresses, so its loopback traffic cannot be subtracted accurately.
+| File or directory | Contents |
+| --- | --- |
+| `app_traffic_history/` | Per-process traffic history, application dictionary, and summaries. |
+| `network_traffic_history/` | Independently sampled adapter traffic. The plugin does not read TrafficMonitor’s own history. |
+| `ip_traffic_history/` | Per-minute remote IP details for the most recent **30 days**. This limit does not apply to process or adapter totals. |
+| `app_traffic_state.tsv` | Interface settings, window positions and sizes, and cached cumulative totals. |
+| `traffic_diagnostics.log` | Startup diagnostics. Each launch starts a new log; logging stops after 30 seconds of stable operation. Enable **Persistent logging** to investigate an intermittent issue. |
 
-## Adapter Statistics And Minute History
+**Upgrading from a legacy directory or format:** Exit TrafficMonitor and back up both the old data and any existing `history/` folder. Place the release package’s `HistoryTrafficTool/` directory beside the host executable or in a subdirectory, then run [UpdateTrafficHistory.cmd](./HistoryTrafficTool/UpdateTrafficHistory.cmd). The tool detects the format. Wait for it to finish before restarting TrafficMonitor. If both locations contain data, do not merge or overwrite them by hand. Leave the host’s own `history_traffic.dat` and `history_traffic.dat.bak` in place. Fresh installations do not need migration.
 
-- Adapter sampling runs on the independent collection schedule, targeting roughly one sample per second. Suspending host data requests or pausing UI refresh does not stop sampling.
-- Automatic selection compares traffic increments between valid adjacent observations and prefers physical adapters. A working adapter is reconsidered only after at least 30 idle seconds and when another adapter has new traffic, rather than based on cumulative traffic since boot.
-- Adapter and history-directory switches first commit existing data. Failed persistence rejects the switch and retains the original state and pending bytes for retry.
-- Each completed collection tick checkpoints pending adapter and process history, including retries on idle ticks, instead of waiting 9-10 seconds. Minute coalescing is retained; this does not add per-second history records.
-- API 7 has no safe exit callback. The module remains pinned and persistence does not depend on the plugin destructor. Unfinished samples, scheduling delays or persistent write failures can still lose recent data on exit; zero loss is not guaranteed.
-- Process state, checkpoints, the app dictionary, commit markers and summaries explicitly flush file buffers before replacing existing files. A failed flush preserves the original file and reports failure rather than treating a completed stream write as durable storage.
-- State files now include an integrity checksum while remaining compatible with legacy state files without checksums. When state, process checkpoints or commit markers are corrupt, recovery-related files are preserved unchanged in a `recovery/` subdirectory of their respective folders before rebuilding totals from trusted history and resuming collection. Pending traffic that has been lost is not retained as valid cumulative traffic in the state cache. Valid checkpoints are deduplicated by commit ID so stale checkpoints are not counted again.
-- Damaged network checkpoints preserve the original file and recover only the complete, individually validated prefix. Diagnostics retain a recovery notice; missing traffic is never estimated. Failed quarantine, damaged app dictionaries or conflicts between append journals and raw history still block unsafe writes and require manual recovery.
-- Failed writes retain pending data in memory for retry; state is not saved ahead of a failed checkpoint. Tests cover zero-filled files, truncation, checksum failures, missing/stale checkpoints, repeated restarts and forced process termination. These are not physical power-cut tests: hardware failures, unflushed data and traffic not yet sampled cannot be guaranteed recoverable.
-- Consecutive short samples within a minute are merged. Samples crossing a minute boundary and long intervals retain their actual endpoints; bytes are never distributed proportionally.
-- Network range totals include only records fully contained in the selected range. Boundary bytes are shown separately and excluded from those totals.
-- Sample coverage distinguishes missing observations from measured zero traffic. Long sampling intervals are flagged.
-- Range controls use local time. Storage and adapter exports use UTC, preserving adapter identity, precision and boundary flags. Ambiguous daylight-saving minutes follow Windows time-zone conversion rules.
-- Adapter selection affects subsequent collection. Historical totals include records from previous selections. The export menu offers process history and adapter history separately.
-- Adapter history starts when this feature is enabled. Existing process history is retained and is not backfilled into adapter totals. ETW process totals can still differ from adapter counters.
-- Day, week, month and year shortcuts follow the current time. Manual date/time edits stop following; the checkbox can resume it.
+<a id="faq"></a>
+## FAQ
 
-## V2 Connection-Level Hybrid Collection
+**Why don’t process totals match adapter totals?** Adapter totals come from byte counters on the selected interface. Process totals attribute TCP/UDP activity to applications, can include virtual adapters and tunnels, and exclude local loopback. These are different measurements. When comparing with TrafficMonitor, select the same adapter and compare **bytes added over the same start and end times**. Switching adapters affects future samples, not past records.
 
-- EStats uses native Windows IPv4/IPv6 APIs, with only `TcpConnectionEstatsData` enabled. No extra driver, service or runtime is required. ETW continues when EStats cannot be enabled.
-- Connection tables are checked every 500 ms, with counter reads targeting one second, independently of UI refresh. Initial observations, counter rollback and recovery after failed sampling establish new baselines rather than backfilling unknown intervals.
-- Native TCP endpoint, lifecycle and sequence events verify the handoff. A complete ETW prefix must agree with two stable native snapshots; previously credited bytes are not replayed. Missing identity, sequence origins or boundary evidence denies the switch.
-- If EStats reads fail, time out or disagree with verified sequence positions, accounting falls back to ETW sequence ranges known not to have been counted. Duplicate ranges and SYN/FIN control sequence numbers are excluded; unresolved portions are explicitly marked incomplete rather than estimated.
-- History commits and checkpoints run on the independent collection schedule, without host/UI callbacks. Failed writes retry the same batch instead of accumulating it again.
-- Identities include endpoints, IPv6 scopes, PID, process creation time and a connection generation. `TCP_TABLE_OWNER_MODULE_ALL` supplies both owning PID and connection creation time for stronger tuple-reuse validation than a PID-only table.
-- New history distinguishes same-name applications by full executable path. Unknown ownership retains its bytes under anonymous PID entries; hiding those rows does not change totals.
-- Legacy history is retained. New records reuse daily TSV files and the existing dictionary; state records the timestamp of the first V2 record. Checksummed daily `.quality.tsv` files record source, confidence and actual event time ranges, not minute coverage or another additive traffic ledger.
-- Corrupt provenance marks source/completeness unknown without modifying valid bytes. Legacy records are not backfilled or presented as V2 observations.
-- New checkpoints and append transactions carry unique commit IDs and checksums. Legitimate identical traffic in one minute is not mistaken for a replay; conflicting recovery preserves existing files and reports an error.
-- The Diagnostics view shows ETW loss/parsing failures, EStats enable/read failures, actual source switches, fallbacks, incomplete intervals, unattributed bytes and history write health. Anomaly markers with zero traffic are persisted too. Pausing refresh affects the UI only.
+**Why is some traffic missing from a range total?** An adapter sample that crosses a query boundary is reported separately. Its bytes are neither split proportionally nor added to the range total. Incomplete sample coverage means part of the period was not observed, not that traffic was zero. Pausing the display does not stop background collection.
 
-## Build
+**What if process data is missing or shows `n/a` after restart?** For `StartTrace failed`, first check that TrafficMonitor is running as administrator. Open plugin diagnostics to check collection status, lost events, and history writes. After an unexpected shutdown, the plugin attempts to preserve damaged files in the corresponding `recovery/` folder and rebuild from trusted records. It does not estimate unsaved traffic. If errors persist, exit the host and back up all of `history/` before investigating; do not delete checkpoints or the application dictionary.
 
-Open `ProcessTrafficPlugin.sln` in Visual Studio or Build Tools with the MSVC v145 toolset and Windows SDK, then build with:
+## Technical details and build
 
-- **Configuration:** `Release`
-- **Platform:** `x64`
+<details>
+<summary>Collection, time boundaries, and write protection</summary>
 
-You can build from the command line with MSBuild:
+- Adapter sampling takes differences between 64-bit counters roughly once per second. Automatic selection prefers physical adapters and compares successive valid samples, not totals since boot. Short samples within one minute can be merged; longer samples and those crossing a minute retain their actual endpoints. The UI filters by local time; adapter exports use UTC.
+- Per-process collection uses ETW. TCP connections can switch to Windows TCP EStats after endpoint, lifecycle, and sequence checks. A source switch does not replay previously counted bytes; uncertain intervals are marked incomplete. Full executable paths distinguish same-name applications, and unattributed bytes remain under anonymous PIDs.
+- History writes flush file buffers before replacement and retry on failure. Commit IDs and checksums guard against replay after restart. A damaged dictionary or a conflict between the append journal and raw history blocks unsafe writes. Old process history is not backfilled into adapter or IP history. Daily `.quality.tsv` files describe source and quality; they are not additional traffic to sum.
+
+</details>
+
+Only source builds require Visual Studio or Build Tools, MSVC v145, and the Windows SDK. From the solution directory, run:
 
 ```powershell
 msbuild "ProcessTrafficPlugin.sln" /p:Configuration=Release /p:Platform=x64
 ```
 
-# Open the main interface
-
-## Right-click the program and open Plugin Management
-
-<img width="587" height="533" alt="image" src="https://github.com/user-attachments/assets/32f020d1-56d8-4d96-8db1-20829a1b6243" />
-
-
-## Right-click the plugin again to open Traffic Details
-
-<img width="710" height="462" alt="image" src="https://github.com/user-attachments/assets/e9ece008-b293-482a-adcd-f8b49aafc6fc" />
-
-
-<img width="884" height="730" alt="image" src="https://github.com/user-attachments/assets/7f1a96af-bdb4-4a35-a988-9f3710ef8928" />
-
-<img width="884" height="730" alt="image" src="https://github.com/user-attachments/assets/486f07bc-de66-4087-8a69-532eb8838ccf" />
+The build produces `ProcessTrafficPlugin.dll` in the solution directory.
