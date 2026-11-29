@@ -9,6 +9,7 @@
 <img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/8c2b3a19-b764-4f9d-8d65-28f79f64ad7f" />
 
 小组件可以调整为透明背景。
+
 <img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/c7ebe5a7-1d97-4def-8832-ac93f8c123c9" />
 
 
