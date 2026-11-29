@@ -6,10 +6,9 @@
 
  [安装](#install) · [旧版升级](#upgrade) · [常见问题](#faq)
 
-<img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/db9a599f-6f9a-4bbd-8667-274fa3572ed4" />
+<img width="418" height="440" alt="image" src="https://github.com/user-attachments/assets/8c2b3a19-b764-4f9d-8d65-28f79f64ad7f" />
 
-<img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/6ab2daa1-ea35-4e60-a056-3f9aff61f377" />
-
+<img width="900" height="831" alt="image" src="https://github.com/user-attachments/assets/19b8def3-3e5f-4503-abe9-985d59003e74" />
 
 
 <summary>查看详情窗口：展开一个进程的 IPv4 / IPv6 明细（示例数据）</summary>
