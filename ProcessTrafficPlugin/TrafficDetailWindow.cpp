@@ -14,6 +14,8 @@
 #include <objbase.h>
 #include <Richedit.h>
 #include <uxtheme.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -29,6 +31,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "windowscodecs.lib")
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace
@@ -57,6 +60,10 @@ constexpr int kOptionsShowWidgetId = 1107;
 constexpr int kTransparencyLabelId = 1108;
 constexpr int kTransparencySliderId = 1109;
 constexpr int kTransparencyValueId = 1110;
+constexpr int kWidgetSkinLabelId = 1111;
+constexpr int kWidgetSkinNameId = 1112;
+constexpr int kWidgetSkinBrowseId = 1113;
+constexpr int kWidgetSkinResetId = 1114;
 constexpr int kWidgetPinId = 1150;
 constexpr int kWidgetCloseId = 1151;
 constexpr int kWidgetOpenId = 1152;
@@ -608,14 +615,15 @@ __declspec(noinline) int TextWidth(HDC dc, std::wstring_view text)
     return size.cx;
 }
 
-void CompositeWidgetPixels(DWORD* pixels, int count, COLORREF ink, COLORREF canvas, unsigned opacity)
+void CompositeWidgetPixels(DWORD* pixels, int count, COLORREF ink, COLORREF canvas, unsigned opacity, const DWORD* skin = nullptr)
 {
     const auto bgr = [](COLORREF c) { return (c >> 16) | (c & 0xff00) | ((c & 0xff) << 16); };
-    const auto foreground = bgr(ink), surface = bgr(canvas);
+    const auto foreground = bgr(ink), solid = bgr(canvas);
     for (int i = 0; i < count; ++i)
     {
         const auto mask = ((pixels[i] & 255) + ((pixels[i] >> 8) & 255) + ((pixels[i] >> 16) & 255)) / 3;
         const auto background = (255 - mask) * opacity / 255;
+        const auto surface = skin ? skin[i] : solid;
         // Red and blue fit in separate 16-bit lanes until the final division.
         const auto rb = (foreground & 0xff00ff) * mask + (surface & 0xff00ff) * background + 0x800080;
         const auto green = (((foreground >> 8) & 255) * mask + ((surface >> 8) & 255) * background + 127) / 255;
@@ -640,6 +648,55 @@ bool IsLocalDrivePath(std::wstring_view path)
     const wchar_t root[] = { path[0], L':', L'\\', L'\0' };
     const UINT type = GetDriveTypeW(root);
     return type > DRIVE_NO_ROOT_DIR && type != DRIVE_REMOTE;
+}
+
+std::vector<DWORD> LoadWidgetBackground(const std::wstring& path, UINT width, UINT height)
+{
+    constexpr uint64_t max_pixels = 40000000;
+    const auto pixels = static_cast<uint64_t>(width) * height;
+    if (!pixels || pixels > max_pixels || !IsLocalDrivePath(path)) return {};
+    struct Apartment
+    {
+        HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } apartment;
+    if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE) return {};
+
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICBitmapClipper> clipper;
+    ComPtr<IWICBitmapScaler> scaler;
+    ComPtr<IWICFormatConverter> colors;
+    UINT source_width{}, source_height{};
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&source_width, &source_height)) ||
+        !source_width || !source_height || static_cast<uint64_t>(source_width) * source_height > max_pixels) return {};
+
+    const auto crop_width = std::clamp(static_cast<uint64_t>(source_height) * width / height, uint64_t{1}, static_cast<uint64_t>(source_width));
+    const auto crop_height = std::clamp(static_cast<uint64_t>(source_width) * height / width, uint64_t{1}, static_cast<uint64_t>(source_height));
+    const WICRect crop{ static_cast<INT>((source_width - crop_width) / 2), static_cast<INT>((source_height - crop_height) / 2),
+        static_cast<INT>(crop_width), static_cast<INT>(crop_height) };
+    if (FAILED(factory->CreateFormatConverter(&colors)) || FAILED(colors->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) ||
+        FAILED(factory->CreateBitmapClipper(&clipper)) || FAILED(clipper->Initialize(colors.Get(), &crop)) ||
+        FAILED(factory->CreateBitmapScaler(&scaler)) || FAILED(scaler->Initialize(clipper.Get(), width, height, WICBitmapInterpolationModeFant))) return {};
+    std::vector<DWORD> image(static_cast<size_t>(pixels));
+    if (FAILED(scaler->CopyPixels(nullptr, width * sizeof(DWORD), static_cast<UINT>(image.size() * sizeof(DWORD)),
+        reinterpret_cast<BYTE*>(image.data())))) return {};
+    const DWORD canvas = (kCanvas >> 16) | (kCanvas & 0xff00) | ((kCanvas & 255) << 16);
+    for (auto& pixel : image)
+    {
+        // Keep dark ranking text readable on both light and dark pictures.
+        const DWORD weight = (pixel >> 24) * 45 / 100;
+        DWORD softened{};
+        for (int shift = 0; shift < 24; shift += 8)
+            softened |= ((((pixel >> shift) & 255) * weight + ((canvas >> shift) & 255) * (255 - weight)) / 255) << shift;
+        pixel = softened;
+    }
+    return image;
 }
 
 using ShortcutNames = std::vector<std::pair<std::wstring, std::wstring>>;
@@ -987,7 +1044,9 @@ struct OptionsDialogData
     CHistoryTrafficStore::DisplayLanguage language;
     CHistoryTrafficStore::DisplayOptions& options;
     std::wstring& adapter;
+    CTrafficDetailWindow* preview{};
     std::vector<std::wstring> adapterIds;
+    std::wstring skin;
     int wheelDelta{};
 };
 
@@ -1011,18 +1070,52 @@ LRESULT CALLBACK RowsWheelProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l
     return DefSubclassProc(hwnd, message, w_param, l_param);
 }
 
-void ShowTransparencyOptions(HWND dialog, bool visible)
+void ShowWidgetOptions(HWND dialog, bool visible)
 {
-    for (const int id : { kTransparencyLabelId, kTransparencySliderId, kTransparencyValueId })
+    for (const int id : { kTransparencyLabelId, kTransparencySliderId, kTransparencyValueId,
+        kWidgetSkinLabelId, kWidgetSkinNameId, kWidgetSkinBrowseId, kWidgetSkinResetId })
         ShowWindow(GetDlgItem(dialog, id), visible ? SW_SHOW : SW_HIDE);
 }
 
-void UpdateTransparencyValue(HWND dialog)
+void UpdateWidgetSkinOptions(HWND dialog, const OptionsDialogData& data)
 {
-    const auto value = SendDlgItemMessageW(dialog, kTransparencySliderId, TBM_GETPOS, 0, 0);
+    const auto name = data.skin.empty() ? GetLocalizedText(data.language, { L"Default", L"默认" }) :
+        data.skin.c_str() + (data.skin.find_last_of(L"\\/") + 1);
+    SetDlgItemTextW(dialog, kWidgetSkinNameId, name);
+    EnableWindow(GetDlgItem(dialog, kWidgetSkinResetId), !data.skin.empty());
+}
+
+void PickWidgetSkin(HWND owner, OptionsDialogData& data)
+{
+    std::wstring path(32768, L'\0');
+    OPENFILENAMEW file{ sizeof(file) };
+    file.hwndOwner = owner;
+    file.lpstrFilter = GetLocalizedText(data.language, { L"Images (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0",
+        L"图片 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0" });
+    file.lpstrFile = path.data();
+    file.nMaxFile = static_cast<DWORD>(path.size());
+    file.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&file)) return;
+    path.resize(wcslen(path.c_str()));
+    const bool loaded = data.preview ? data.preview->PreviewWidgetBackground(path) : !LoadWidgetBackground(path, 1, 1).empty();
+    if (!loaded)
+    {
+        MessageBoxW(owner, GetLocalizedText(data.language, { L"Could not read this image. Choose a supported local image under 40 megapixels.",
+            L"无法读取此图片。请选择支持的本地图片，且不超过 4000 万像素。" }),
+            GetLocalizedText(data.language, { L"Background image", L"背景图片" }), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    data.skin = std::move(path);
+    UpdateWidgetSkinOptions(owner, data);
+}
+
+void UpdateTransparencyValue(HWND dialog, CTrafficDetailWindow* preview = nullptr)
+{
+    const auto value = static_cast<int>(SendDlgItemMessageW(dialog, kTransparencySliderId, TBM_GETPOS, 0, 0));
     auto label = std::to_wstring(value);
     label.push_back(L'%');
     SetDlgItemTextW(dialog, kTransparencyValueId, label.c_str());
+    if (preview) preview->PreviewWidgetTransparency(value);
 }
 
 INT_PTR CALLBACK OptionsDialogProc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param)
@@ -1122,26 +1215,42 @@ INT_PTR CALLBACK OptionsDialogProc(HWND hwnd, UINT message, WPARAM w_param, LPAR
         SendMessageW(slider, TBM_SETPOS, TRUE, data.options.widgetTransparency);
         StyleInput(slider, TrackChrome);
         UpdateTransparencyValue(hwnd);
-        ShowTransparencyOptions(hwnd, data.options.showWidget);
-        add_control(L"STATIC", L"", SS_ETCHEDHORZ, -1, { 10, 174, 238, 175 });
+        add_control(L"STATIC", localized({ L"Background image", L"背景图片" }), SS_CENTERIMAGE, kWidgetSkinLabelId, { 19, 173, 100, 192 });
+        add_control(L"STATIC", L"", SS_ENDELLIPSIS | SS_CENTERIMAGE | SS_NOPREFIX, kWidgetSkinNameId, { 105, 173, 164, 192 });
+        add_control(L"BUTTON", localized({ L"Browse...", L"浏览..." }), WS_TABSTOP, kWidgetSkinBrowseId, { 166, 173, 207, 192 });
+        add_control(L"BUTTON", localized({ L"Reset", L"默认" }), WS_TABSTOP, kWidgetSkinResetId, { 210, 173, 238, 192 });
+        UpdateWidgetSkinOptions(hwnd, data);
+        ShowWidgetOptions(hwnd, data.options.showWidget);
+        add_control(L"STATIC", L"", SS_ETCHEDHORZ, -1, { 10, 197, 238, 198 });
         const auto logging = add_control(L"BUTTON", localized({ L"Persistent logging", L"持续日志" }),
-            WS_TABSTOP | BS_AUTOCHECKBOX, kOptionsKeepLogsId, { 10, 180, 238, 195 });
+            WS_TABSTOP | BS_AUTOCHECKBOX, kOptionsKeepLogsId, { 10, 203, 238, 218 });
         Button_SetCheck(logging, data.options.keepLogs ? BST_CHECKED : BST_UNCHECKED);
-        add_control(L"BUTTON", localized({ L"Diagnostics", L"诊断" }), WS_TABSTOP, kDiagnosticsId, { 10, 200, 75, 218 });
-        add_control(L"BUTTON", localized({ L"OK", L"确定" }), WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, { 128, 200, 180, 218 });
-        add_control(L"BUTTON", localized({ L"Cancel", L"取消" }), WS_TABSTOP, IDCANCEL, { 186, 200, 238, 218 });
+        add_control(L"BUTTON", localized({ L"Diagnostics", L"诊断" }), WS_TABSTOP, kDiagnosticsId, { 10, 223, 75, 241 });
+        add_control(L"BUTTON", localized({ L"OK", L"确定" }), WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, { 128, 223, 180, 241 });
+        add_control(L"BUTTON", localized({ L"Cancel", L"取消" }), WS_TABSTOP, IDCANCEL, { 186, 223, 238, 241 });
         SendMessageW(hwnd, DM_SETDEFID, IDOK, 0);
         return TRUE;
     }
     auto* data = reinterpret_cast<OptionsDialogData*>(GetWindowLongPtrW(hwnd, DWLP_USER));
     if (message == WM_COMMAND && LOWORD(w_param) == kOptionsShowWidgetId)
     {
-        ShowTransparencyOptions(hwnd, Button_GetCheck(GetDlgItem(hwnd, kOptionsShowWidgetId)) == BST_CHECKED);
+        ShowWidgetOptions(hwnd, Button_GetCheck(GetDlgItem(hwnd, kOptionsShowWidgetId)) == BST_CHECKED);
         return TRUE;
     }
-    if (message == WM_HSCROLL && l_param == reinterpret_cast<LPARAM>(GetDlgItem(hwnd, kTransparencySliderId)))
+    if (message == WM_COMMAND && data)
     {
-        UpdateTransparencyValue(hwnd);
+        if (LOWORD(w_param) == kWidgetSkinBrowseId) { PickWidgetSkin(hwnd, *data); return TRUE; }
+        if (LOWORD(w_param) == kWidgetSkinResetId)
+        {
+            data->skin.clear();
+            if (data->preview) data->preview->PreviewWidgetBackground(data->skin);
+            UpdateWidgetSkinOptions(hwnd, *data);
+            return TRUE;
+        }
+    }
+    if (message == WM_HSCROLL && data && l_param == reinterpret_cast<LPARAM>(GetDlgItem(hwnd, kTransparencySliderId)))
+    {
+        UpdateTransparencyValue(hwnd, data->preview);
         return TRUE;
     }
     if (message == WM_COMMAND && LOWORD(w_param) == kDiagnosticsId && data)
@@ -1191,7 +1300,7 @@ INT_PTR CALLBACK OptionsDialogProc(HWND hwnd, UINT message, WPARAM w_param, LPAR
                 Button_GetCheck(GetDlgItem(hwnd, kOptionsKeepLogsId)) == BST_CHECKED,
                 Button_GetCheck(GetDlgItem(hwnd, kHidePidCheckId)) == BST_CHECKED,
                 Button_GetCheck(GetDlgItem(hwnd, kOptionsShowWidgetId)) == BST_CHECKED, data->options.widgetTopmost,
-                static_cast<int>(SendDlgItemMessageW(hwnd, kTransparencySliderId, TBM_GETPOS, 0, 0)) };
+                static_cast<int>(SendDlgItemMessageW(hwnd, kTransparencySliderId, TBM_GETPOS, 0, 0)), std::move(data->skin) };
             const int selected = ComboBox_GetCurSel(GetDlgItem(hwnd, kAdapterComboId));
             if (selected >= 0 && static_cast<size_t>(selected) < data->adapterIds.size()) data->adapter = data->adapterIds[selected];
             EndDialog(hwnd, IDOK);
@@ -1351,6 +1460,46 @@ void CTrafficDetailWindow::RefreshOptions()
     if (m_hwnd) PostMessageW(m_hwnd, kOptionsChangedMessage, 0, 0);
 }
 
+void CTrafficDetailWindow::PreviewWidgetTransparency(int value)
+{
+    if (m_widgetTransparency == value || !IsWidgetVisible()) return;
+    m_widgetTransparency = value;
+    ShowWindow(GetDlgItem(m_widget, kWidgetOpenId), value ? SW_HIDE : SW_SHOWNA);
+    SetWidgetPassThrough(value > 50 && (GetWindowLongPtrW(m_widget, GWL_EXSTYLE) & WS_EX_TOPMOST));
+    RedrawWindow(m_widget, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+}
+
+bool CTrafficDetailWindow::UpdateWidgetSkin(const std::wstring& path, SIZE size, bool keepPreviousOnError)
+{
+    if (!keepPreviousOnError && m_widgetSkinPath == path && m_widgetSkinSize.cx == size.cx && m_widgetSkinSize.cy == size.cy)
+        return path.empty() || !m_widgetSkin.empty();
+    auto image = LoadWidgetBackground(path, size.cx, size.cy);
+    const bool valid = path.empty() || !image.empty();
+    if (valid || !keepPreviousOnError)
+    {
+        m_widgetSkin = std::move(image);
+        m_widgetSkinPath = path;
+        m_widgetSkinSize = size;
+    }
+    return valid;
+}
+
+bool CTrafficDetailWindow::PreviewWidgetBackground(const std::wstring& path, bool keepPreviousOnError)
+{
+    RECT area{};
+    if (!IsWidgetVisible() || !GetClientRect(m_widget, &area))
+        return !keepPreviousOnError || path.empty() || !LoadWidgetBackground(path, 1, 1).empty();
+    const bool valid = UpdateWidgetSkin(path, { area.right, area.bottom }, keepPreviousOnError);
+    if (valid || !keepPreviousOnError) RedrawWindow(m_widget, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    return valid;
+}
+
+void CTrafficDetailWindow::RestoreWidgetPreview(const CHistoryTrafficStore::DisplayOptions& options)
+{
+    if (m_widgetSkinPath != options.widgetBackground) PreviewWidgetBackground(options.widgetBackground, false);
+    PreviewWidgetTransparency(options.widgetTransparency);
+}
+
 void CTrafficDetailWindow::SetWidgetVisible(bool visible)
 {
     if (!visible)
@@ -1361,6 +1510,8 @@ void CTrafficDetailWindow::SetWidgetVisible(bool visible)
             ShowWindow(m_widget, SW_HIDE);
             SetWidgetPassThrough(false);
         }
+        m_widgetSkinPath.clear();
+        std::vector<DWORD>().swap(m_widgetSkin);
         return;
     }
 
@@ -1412,6 +1563,7 @@ void CTrafficDetailWindow::SetWidgetVisible(bool visible)
         (std::max)(compact_width, 2 * (network_width + compact_speed + 12)));
     const int fixed = WidgetFixedHeight(row);
     const int height = (std::min)(static_cast<int>(work.bottom - work.top), options.rows * row + fixed);
+    UpdateWidgetSkin(options.widgetBackground, { width, height }, false);
     const auto title = GetLocalizedText(language, { L"Traffic widget", L"流量小组件" });
     if (!m_widget)
     {
@@ -1422,7 +1574,8 @@ void CTrafficDetailWindow::SetWidgetVisible(bool visible)
         window.lpszClassName = kWidgetClassName;
         window.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassW(&window);
-        m_widget = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, kWidgetClassName, title, WS_POPUP | WS_CLIPCHILDREN,
+        const DWORD style = WS_EX_TOOLWINDOW | WS_EX_LAYERED | (options.widgetTopmost ? WS_EX_TOPMOST : 0);
+        m_widget = CreateWindowExW(style, kWidgetClassName, title, WS_POPUP | WS_CLIPCHILDREN,
             std::clamp(has_saved ? saved.x : work.right - width - 16, work.left, work.right - width),
             std::clamp(has_saved ? saved.y : work.top + 16, work.top, work.bottom - height), width, height,
             nullptr, nullptr, window.hInstance, this);
@@ -1589,8 +1742,10 @@ bool CTrafficDetailWindow::PresentWidget()
         const bool contrast = HighContrast();
         // Win32 treats zero-alpha pixels as click-through; retain an imperceptible hit surface.
         const unsigned opacity = (std::max)(1, 255 - (contrast ? 0 : m_widgetTransparency * 255 / 100));
+        const auto skin = !contrast && m_widgetTransparency < 100 && m_widgetSkinSize.cx == area.right &&
+            m_widgetSkinSize.cy == area.bottom && !m_widgetSkin.empty() ? m_widgetSkin.data() : nullptr;
         CompositeWidgetPixels(pixels, area.right * area.bottom, contrast ? GetSysColor(COLOR_WINDOWTEXT) : kInk,
-            contrast ? GetSysColor(COLOR_WINDOW) : kCanvas, opacity);
+            contrast ? GetSysColor(COLOR_WINDOW) : kCanvas, opacity, skin);
         SIZE size{ area.right, area.bottom };
         POINT source{};
         BLENDFUNCTION blend{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
@@ -1713,11 +1868,12 @@ LRESULT CALLBACK CTrafficDetailWindow::WidgetWndProc(HWND hwnd, UINT message, WP
 }
 
 bool CTrafficDetailWindow::EditOptions(HWND parent, const CProcNetPlugin& plugin,
-    CHistoryTrafficStore::DisplayLanguage language, CHistoryTrafficStore::DisplayOptions& options, std::wstring& adapter)
+    CHistoryTrafficStore::DisplayLanguage language, CHistoryTrafficStore::DisplayOptions& options,
+    std::wstring& adapter, CTrafficDetailWindow* preview)
 {
     const INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_UPDOWN_CLASS | ICC_BAR_CLASSES };
     InitCommonControlsEx(&controls);
-    OptionsDialogData data{ plugin, language, options, adapter, {} };
+    OptionsDialogData data{ plugin, language, options, adapter, preview, {}, options.widgetBackground };
     struct alignas(DWORD)
     {
         DLGTEMPLATE dialog{};
@@ -1726,9 +1882,11 @@ bool CTrafficDetailWindow::EditOptions(HWND parent, const CProcNetPlugin& plugin
     } definition;
     definition.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
     definition.dialog.cx = 248;
-    definition.dialog.cy = 228;
-    return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &definition.dialog, parent,
-        OptionsDialogProc, reinterpret_cast<LPARAM>(&data)) == IDOK;
+    definition.dialog.cy = 251;
+    if (DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &definition.dialog, parent,
+        OptionsDialogProc, reinterpret_cast<LPARAM>(&data)) == IDOK) return true;
+    if (preview) preview->RestoreWidgetPreview(options);
+    return false;
 }
 
 void CTrafficDetailWindow::EnsureWindowClassRegistered()

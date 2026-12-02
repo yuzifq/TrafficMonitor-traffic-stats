@@ -5,8 +5,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $bytes = (Get-Item -LiteralPath $Path).Length
-# Budget separately for the visual refresh, IP history, and window placement with one-time import.
-$limit = 640512 + 25000 + 24KB + 3KB
+# Separate budgets for the UI, IP history, placement import, tunnel filter, and widget background preview.
+$limit = 640512 + 25000 + 24KB + 3KB + 3KB + 10KB
 if ($bytes -ge $limit) {
     throw "Release DLL is $bytes bytes; it must be strictly smaller than $limit bytes."
 }

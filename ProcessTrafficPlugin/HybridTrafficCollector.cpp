@@ -1,7 +1,12 @@
+#include <winsock2.h>
+#include <iphlpapi.h>
 #include "HybridTrafficCollector.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <cwctype>
 
 using Traffic::U64;
 namespace
@@ -18,6 +23,16 @@ void Merge(CHybridTrafficCollector::Delta& target, const CHybridTrafficCollector
         target.confidence = (std::max)(target.confidence, delta.confidence);
     }
 }
+
+bool IsProxyTunnelAdapter(const IP_ADAPTER_ADDRESSES& adapter)
+{
+    std::wstring name = adapter.Description ? adapter.Description : L"";
+    for (auto& ch : name) ch = static_cast<wchar_t>(std::towlower(ch));
+    if (name.find(L"wintun") != name.npos || name.find(L"mihomo") != name.npos ||
+        name.find(L"sing-box") != name.npos || name.find(L"clash") != name.npos) return true;
+    const auto alias = adapter.FriendlyName;
+    return alias && (!_wcsicmp(alias, L"mihomo") || !_wcsicmp(alias, L"clash") || !_wcsicmp(alias, L"sing-box"));
+}
 }
 
 CHybridTrafficCollector::CHybridTrafficCollector()
@@ -25,6 +40,58 @@ CHybridTrafficCollector::CHybridTrafficCollector()
     m_etw.SetEventSink(EventCallback, this);
 }
 CHybridTrafficCollector::~CHybridTrafficCollector() { Stop(); }
+
+CHybridTrafficCollector::TunnelPrefixes CHybridTrafficCollector::ReadTunnelPrefixes()
+{
+    ULONG size = 15 * 1024;
+    std::vector<unsigned char> buffer(size);
+    constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    auto adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    auto result = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
+    if (result == ERROR_BUFFER_OVERFLOW)
+    {
+        buffer.resize(size);
+        adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+        result = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
+    }
+    TunnelPrefixes tunnels, other;
+    if (result != NO_ERROR) return tunnels;
+    for (auto* adapter = adapters; adapter; adapter = adapter->Next)
+    {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        auto& prefixes = IsProxyTunnelAdapter(*adapter) ? tunnels : other;
+        for (auto* ip = adapter->FirstUnicastAddress; ip; ip = ip->Next)
+        {
+            const auto* socket = ip->Address.lpSockaddr;
+            const auto length = ip->OnLinkPrefixLength;
+            if (!socket || ip->Address.iSockaddrLength < static_cast<int>(sizeof(sockaddr_in)) || socket->sa_family != AF_INET ||
+                !length || length > 32) continue;
+            const auto address = reinterpret_cast<const sockaddr_in*>(socket)->sin_addr.s_addr;
+            if (!address) continue;
+            const auto mask = _byteswap_ulong(0xffffffffu << (32 - length));
+            prefixes.emplace_back(address & mask, mask);
+        }
+    }
+    // Do not suppress a prefix also used by a non-proxy interface.
+    tunnels.erase(std::remove_if(tunnels.begin(), tunnels.end(), [&](const auto& tunnel) {
+        for (const auto& link : other)
+            if (((tunnel.first ^ link.first) & tunnel.second & link.second) == 0) return true;
+        return false;
+    }), tunnels.end());
+    return tunnels;
+}
+
+bool CHybridTrafficCollector::IsTunnelCopy(const Traffic::ConnectionKey& key) const
+{
+    if (key.family != 4 || m_tunnelPrefixes.empty()) return false;
+    std::uint32_t local{}, remote{};
+    std::memcpy(&local, key.local.data(), sizeof(local));
+    std::memcpy(&remote, key.remote.data(), sizeof(remote));
+    // The classic ETW receive layout can reverse the endpoints.
+    for (const auto& prefix : m_tunnelPrefixes)
+        if ((local & prefix.second) == prefix.first || (remote & prefix.second) == prefix.first) return true;
+    return false;
+}
 
 bool CHybridTrafficCollector::SetCommitSink(CommitSink sink, void* context)
 {
@@ -38,9 +105,11 @@ bool CHybridTrafficCollector::SetCommitSink(CommitSink sink, void* context)
 bool CHybridTrafficCollector::Start()
 {
     std::lock_guard<std::mutex> control(m_controlMutex);
+    if (m_running) return true;
+    auto prefixes = ReadTunnelPrefixes();
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_running) return true;
+        m_tunnelPrefixes.swap(prefixes);
         m_running = true;
         m_lastPublish = Traffic::FileTimeNow();
         m_lastPublishTick = GetTickCount64();
@@ -79,7 +148,7 @@ void CHybridTrafficCollector::Stop()
     const auto& lastSamples = m_estats.Poll();
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        for (const auto& sample : lastSamples) m_sources.Observe(sample);
+        for (const auto& sample : lastSamples) if (!IsTunnelCopy(sample.key)) m_sources.Observe(sample);
     }
     m_proof.Stop();
     m_estats.Stop();
@@ -108,7 +177,7 @@ void CHybridTrafficCollector::ProofCallback(void* context, const CTcpProofCollec
     if (!collector.m_includeProofLoopback && event.endpoints &&
         (Traffic::IsLoopback(event.key.local, event.key.family) || Traffic::IsLoopback(event.key.remote, event.key.family))) return;
     std::lock_guard<std::mutex> lock(collector.m_mutex);
-    collector.m_sources.OnProof(event);
+    if (!event.endpoints || !collector.IsTunnelCopy(event.key)) collector.m_sources.OnProof(event);
 }
 
 void CHybridTrafficCollector::OnEvent(const Traffic::NetworkEvent& event)
@@ -116,6 +185,7 @@ void CHybridTrafficCollector::OnEvent(const Traffic::NetworkEvent& event)
     if ((!event.bytes && !event.lifecycle) || event.retransmit || event.preStart) return;
     std::lock_guard<std::mutex> lock(m_mutex);
     (event.send ? m_diagnostics.rawTx : m_diagnostics.rawRx) += event.bytes;
+    if (event.hasEndpoints && IsTunnelCopy(event.key)) return;
     bool ambiguous{};
     if (!m_sources.KeepLegacy(event, &ambiguous))
     {
@@ -373,15 +443,18 @@ void CHybridTrafficCollector::Run()
         const auto& observations = m_estats.Poll(sample);
         const auto etw = sample ? m_etw.GetDiagnostics() : CEtwProcNetCollector::Diagnostics{};
         const auto proof = m_proof.GetDiagnostics();
+        const bool refresh_tunnels = cycle % 10 == 0;
+        auto prefixes = refresh_tunnels ? ReadTunnelPrefixes() : TunnelPrefixes{};
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            if (refresh_tunnels) m_tunnelPrefixes.swap(prefixes);
             if (sample)
             {
                 const bool proofHealthy = proof.running && !proof.error && !proof.parseFailures && !proof.eventsLost && !proof.buffersLost;
                 const bool legacyHealthy = !etw.queryError && !etw.parseFailures && !etw.eventsLost && !etw.realtimeBuffersLost && !etw.sessionResets;
                 m_sources.SetHealth(proofHealthy, etw.clockType, legacyHealthy);
             }
-            for (const auto& observation : observations) m_sources.Observe(observation);
+            for (const auto& observation : observations) if (!IsTunnelCopy(observation.key)) m_sources.Observe(observation);
             m_sources.Expire();
             DrainSources();
             if (sample)

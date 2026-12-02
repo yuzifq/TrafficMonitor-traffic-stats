@@ -72,6 +72,69 @@ CHistoryTrafficStore::AppTotalEntry App(std::uint64_t rx, std::uint64_t tx, cons
     app.sampleEnd = app.sampleStart + 10000;
     return app;
 }
+
+void CrossMidnightRanges(const std::filesystem::path& fixture)
+{
+    const auto original_now = fakeNow;
+    CHistoryTrafficStore store;
+    store.Initialize(fixture.wstring());
+    fakeNow = { 2026, 11, 0, 30, 23, 58, 0, 0 };
+    const auto yesterday = Day();
+    Check(store.Update({ App(100, 200) }), "Cannot seed the first minute before midnight");
+    fakeNow.wMinute = 59;
+    Check(store.Update({ App(30, 40) }), "Cannot seed the final minute before midnight");
+    fakeNow = { 2026, 12, 0, 1, 0, 0, 0, 0 };
+    Check(store.Update({ App(5, 7) }), "Cannot record traffic across midnight");
+    const auto today = Day();
+    const CHistoryTrafficStore::DateTimeRange combined{ yesterday.start, today.end };
+    const auto rows = store.GetRangeAppTotals(combined);
+    const auto total = store.GetRangeTotal(combined);
+    Check(rows.size() == 1 && rows[0].rxTotalBytes == 135 && rows[0].txTotalBytes == 247 &&
+        total.rxBytes == 135 && total.txBytes == 247, "A cross-midnight query counted cached previous-day bytes twice");
+    Check(store.GetRangeTotal(yesterday).rxBytes == 130 && store.GetRangeTotal(today).rxBytes == 5,
+        "Fixing the cross-midnight query changed either single-day total");
+    Check(store.GetAllTimeTotal().rxBytes == 135 && store.GetAllTimeTotal().txBytes == 247,
+        "Cross-midnight queries changed all-time traffic");
+
+    fakeNow.wHour = 23; fakeNow.wMinute = 59;
+    Check(store.Update({ App(11, 13) }), "Cannot seed a minute for the idle rollover");
+    ++fakeNow.wDay; fakeNow.wHour = fakeNow.wMinute = 0;
+    Check(store.Checkpoint(true) && store.m_currentMinuteKey.empty(), "Idle rollover left the old minute uncommitted");
+    const CHistoryTrafficStore::DateTimeRange extended{ yesterday.start, Day().end };
+    const auto idle = store.GetRangeTotal(extended);
+    CHistoryTrafficStore reopened;
+    reopened.Initialize(fixture.wstring());
+    const auto recovered = reopened.GetRangeTotal(extended);
+    Check(idle.rxBytes == 146 && idle.txBytes == 260 && recovered.rxBytes == idle.rxBytes && recovered.txBytes == idle.txBytes,
+        "Idle rollover or reopening lost or duplicated the final minute before midnight");
+    fakeNow = original_now;
+    std::cout << "PASS: continuous and idle midnight rollover, single-day totals, ranking, and restart agreement\n";
+}
+
+void StreamingDailyExport(const std::filesystem::path& fixture)
+{
+    const auto history = fixture / L"app_traffic_history";
+    const auto day = history / L"2026/10/2026-10-15.tsv";
+    std::filesystem::create_directories(day.parent_path());
+    std::ofstream(history / L"apps.tsv") << "version\t4\napp\t1\tone.exe\napp\t2\ttwo.exe\n";
+    std::ofstream(day) << "09:59\t1\t1\t1\n10:00\t1\t2\t3\n\t2\t4\t5\n10:01\t1\t6\t7\n";
+    CHistoryTrafficStore store;
+    store.Initialize(fixture.wstring());
+    store.GetAllTimeTotal();
+    store.m_bucketTimeRangeByKey.clear();
+    SYSTEMTIME at{2026, 10, 0, 15, 10, 0};
+    const auto target = fixture / L"export.tsv";
+    std::wstring error;
+    Check(store.ExportRange({at, at}, target.wstring(), error), "Minute export failed");
+    const auto expected = "10:00\tUpload\tDownload\none.exe\t3\t2\ntwo.exe\t5\t4\n";
+    Check(Contents(target) == expected && store.m_bucketTimeRangeByKey.empty(),
+        "Export cached old minutes, lost compact rows or ignored the range");
+    std::ofstream(day, std::ios::app) << "99:00\t1\t2\t3\n";
+    Check(!store.ExportRange({at, at}, target.wstring(), error) && Contents(target) == expected &&
+        !std::filesystem::exists(target.wstring() + L".tmp"), "Invalid minute published a partial export");
+    std::cout << "PASS: streaming daily export, compact minute bounds and atomic failure\n";
+}
+
 void IdentityAndLegacy(const std::filesystem::path& fixture)
 {
     fakeNow.wHour = 10; fakeNow.wMinute = 0;
@@ -676,6 +739,8 @@ int main(int argc, char** argv)
         }
         const auto root = std::filesystem::path(L"build") / (L"history-recovery-" + std::to_wstring(GetTickCount64()));
         DateParsing();
+        CrossMidnightRanges(root / L"cross-midnight");
+        StreamingDailyExport(root / L"streaming-export");
         IdentityAndLegacy(root / L"identity");
         DamagedDictionaryAndRaw(root / L"dictionary-and-raw");
         ArchiveFallback(root / L"archive-fallback");

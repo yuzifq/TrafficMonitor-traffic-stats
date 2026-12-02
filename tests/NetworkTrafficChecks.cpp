@@ -478,7 +478,7 @@ void CheckDll(const wchar_t* dll_path, bool collect = true)
         !std::filesystem::exists(fixture / L"network_traffic_history") &&
         Read(host_directory / L"app_traffic_state.tsv") == root_state,
         "Early metadata or late config selected storage outside host/history");
-    Check(std::wstring(plugin->GetInfo(ITMPlugin::TMI_VERSION)) == L"2.0.0", "Plugin version is not 2.0.0");
+    Check(std::wstring(plugin->GetInfo(ITMPlugin::TMI_VERSION)) == L"2.0.1", "Plugin version is not 2.0.1");
     Check(plugin->GetItem(0) && plugin->GetItem(9) && !plugin->GetItem(10), "Process ranking items changed");
     if (!collect)
     {

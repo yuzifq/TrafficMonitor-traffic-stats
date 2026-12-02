@@ -191,7 +191,7 @@ const wchar_t* CProcNetPlugin::GetInfoText(PluginInfoIndex index, CHistoryTraffi
     case TMI_COPYRIGHT:
         return L"Copyright (c) 2026 yuzifq";
     case TMI_VERSION:
-        return L"2.0.0";
+        return L"2.0.1";
     case TMI_URL:
         return L"https://github.com/yuzifq/TrafficMonitor-traffic-stats";
     case TMI_API_VERSION:
@@ -229,7 +229,7 @@ ITMPlugin::OptionReturn CProcNetPlugin::ShowOptionsDialog(void* parent)
     const auto owner = static_cast<HWND>(parent);
     const auto previous_adapter = GetNetworkSnapshot().preferredId;
     auto adapter = previous_adapter;
-    if (!CTrafficDetailWindow::EditOptions(owner, *this, language, options, adapter)) return OR_OPTION_UNCHANGED;
+    if (!CTrafficDetailWindow::EditOptions(owner, *this, language, options, adapter, m_detailWindow.get())) return OR_OPTION_UNCHANGED;
     const bool preferences_changed = !(options == previous);
     const bool adapter_changed = adapter != previous_adapter;
     if (!preferences_changed && !adapter_changed) return OR_OPTION_UNCHANGED;
@@ -241,6 +241,7 @@ ITMPlugin::OptionReturn CProcNetPlugin::ShowOptionsDialog(void* parent)
     }
     if (!saved)
     {
+        if (m_detailWindow) m_detailWindow->RestoreWidgetPreview(previous);
         MessageBoxW(owner, GetLocalizedText(language, { L"Could not save plugin options.", L"无法保存插件选项。" }),
             GetLocalizedText(language, { L"Options", L"选项" }), MB_OK | MB_ICONERROR);
         return OR_OPTION_UNCHANGED;

@@ -33,6 +33,46 @@ void Check(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
 }
+void TunnelFilterChecks()
+{
+    CHybridTrafficCollector engine;
+    Traffic::NetworkEvent event;
+    event.timestamp = Traffic::FileTimeNow();
+    event.bytes = 123;
+    event.hasEndpoints = true;
+    event.key.pid = GetCurrentProcessId();
+    event.key.family = 4;
+    event.key.protocol = 17;
+    event.key.local = { 198, 19, 2, 3 };
+    event.key.remote = { 203, 0, 113, 4 };
+    engine.OnEvent(event);
+    Check(engine.m_raw.size() == 1, "An unconfirmed TUN-like address was wrongly dropped");
+    engine.m_raw.clear();
+    engine.m_tunnelPrefixes.emplace_back(htonl(0xc6120000), htonl(0xfffe0000));
+    engine.OnEvent(event);
+    std::swap(event.key.local, event.key.remote);
+    event.send = true;
+    engine.OnEvent(event);
+    Check(engine.m_raw.empty(), "The two classic ETW endpoint layouts did not filter the same proxy subnet");
+
+    event.key.remote = { 192, 168, 56, 1 };
+    engine.OnEvent(event);
+    event.key.remote = { 198, 20, 0, 1 };
+    engine.OnEvent(event);
+    event.key.family = 6;
+    event.key.remote = { 198, 19, 2, 3 };
+    engine.OnEvent(event);
+    Check(engine.m_raw.size() == 3, "LAN, off-subnet or IPv6 bytes were incorrectly suppressed");
+
+    IP_ADAPTER_ADDRESSES adapter{};
+    wchar_t wintun[] = L"Wintun Userspace Tunnel", vmware[] = L"VMware Virtual Ethernet Adapter";
+    adapter.Description = wintun;
+    Check(IsProxyTunnelAdapter(adapter), "Known proxy tunnel was not recognized");
+    adapter.Description = vmware;
+    Check(!IsProxyTunnelAdapter(adapter), "A generic virtual adapter was treated as a proxy");
+    std::cout << "PASS: known proxy-dedup prefixes, bidirectional ETW endpoints and retained unrelated traffic\n";
+}
+
 void CounterChecks()
 {
     CTcpEStatsCollector::State state;
@@ -525,7 +565,7 @@ int wmain(int argc, wchar_t** argv)
         if (argc == 3 && std::wstring(argv[1]) == L"--audit-counters") { OfficialCountersAudit(argv[2]); return 0; }
         if (argc == 3 && std::wstring(argv[1]) == L"--audit-raw") { RawTrafficAudit(argv[2]); return 0; }
         if (argc == 3 && std::wstring(argv[1]) == L"--audit-raw-capture") { RawTrafficAudit(argv[2], true); return 0; }
-        CounterChecks(); KeyChecks(); LifetimeChecks(); LedgerChecks(); RemoteRateChecks(); ExactConnectionMatchChecks(); MixedSourceBatchChecks(); TcpProofParserChecks(); TcpSourceChecks(); CaptureHealthChecks(); SchedulerChecks(); return 0;
+        CounterChecks(); KeyChecks(); LifetimeChecks(); LedgerChecks(); RemoteRateChecks(); TunnelFilterChecks(); ExactConnectionMatchChecks(); MixedSourceBatchChecks(); TcpProofParserChecks(); TcpSourceChecks(); CaptureHealthChecks(); SchedulerChecks(); return 0;
     }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

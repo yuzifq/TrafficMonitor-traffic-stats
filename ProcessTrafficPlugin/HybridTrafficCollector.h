@@ -85,6 +85,9 @@ private:
     void RecordUnknown(Traffic::U64 start, Traffic::U64 end, Traffic::Confidence confidence);
     void RecordCaptureHealth(const CEtwProcNetCollector::Diagnostics& diagnostics, Traffic::U64 now, bool running);
     void DrainSources();
+    using TunnelPrefixes = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+    static TunnelPrefixes ReadTunnelPrefixes();
+    bool IsTunnelCopy(const Traffic::ConnectionKey& key) const;
     static std::wstring Identity(const Traffic::ProcessIdentity& owner, Traffic::U64 generation);
 
     CEtwProcNetCollector m_etw;
@@ -97,6 +100,7 @@ private:
     std::condition_variable m_wake;
     bool m_running{};
     std::map<Traffic::ConnectionKey, Raw> m_raw;
+    TunnelPrefixes m_tunnelPrefixes;
     std::map<Traffic::ConnectionKey, Flow> m_flows;
     using LedgerKey = std::pair<std::wstring, Traffic::Source>;
     std::map<std::wstring, AppSnapshot> m_current;

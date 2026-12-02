@@ -1690,6 +1690,12 @@ bool CHistoryTrafficStore::Update(const std::vector<AppTotalEntry>& apps)
 bool CHistoryTrafficStore::Checkpoint(bool force)
 {
     if (!m_loaded) return false;
+    if (!m_currentMinuteKey.empty() && m_currentMinuteKey.compare(0, 10, GetCurrentMinuteKey(), 0, 10) != 0)
+    {
+        // Publish the last minute to its daily file even if the new day is idle.
+        if (!FlushCurrentMinute()) { m_writeHealthy = false; return false; }
+        InvalidateRangeCache();
+    }
     const auto now = GetTickCount64();
     bool healthy = true;
     // Leave one scheduler period before the ten-second persistence target.
@@ -1814,10 +1820,12 @@ std::vector<CHistoryTrafficStore::AppTotalEntry> CHistoryTrafficStore::GetRangeA
     query_end_date.wMilliseconds = 0;
 
     const auto add_current_day = [&]() {
+        const auto day = FormatDateKey(today);
         const auto range_start = ToFileTimeValue(normalized.start);
         const auto range_end = ToFileTimeValue(normalized.end);
         for (const auto& bucket_entry : m_bucketByApp)
         {
+            if (bucket_entry.first.compare(0, day.size(), day) != 0) continue;
             if (!EnsureBucketTimeRange(bucket_entry.first))
             {
                 continue;
@@ -1854,7 +1862,7 @@ std::vector<CHistoryTrafficStore::AppTotalEntry> CHistoryTrafficStore::GetRangeA
 
     while (ToFileTimeValue(cursor) <= ToFileTimeValue(query_end_date))
     {
-        if (IsCurrentDate(cursor))
+        if (IsSameDate(cursor, today))
         {
             add_current_day();
             m_rangeHealthy &= m_currentDayHealthy;
@@ -2151,7 +2159,9 @@ bool CHistoryTrafficStore::ExportRange(
             day_range.end = normalized.end;
         }
 
-        if (IsCurrentDate(cursor))
+        const auto start_value = ToFileTimeValue(day_range.start);
+        const auto end_value = ToFileTimeValue(day_range.end);
+        if (IsSameDate(cursor, today))
         {
             std::map<std::wstring, std::vector<std::pair<std::wstring, TrafficAmount>>> current_records;
             for (const auto& bucket_entry : m_bucketByApp)
@@ -2162,7 +2172,7 @@ bool CHistoryTrafficStore::ExportRange(
                 }
                 const auto range_it = m_bucketTimeRangeByKey.find(bucket_entry.first);
                 if (range_it == m_bucketTimeRangeByKey.end() ||
-                    !BucketIntersectsRange(range_it->second, ToFileTimeValue(day_range.start), ToFileTimeValue(day_range.end)))
+                    !BucketIntersectsRange(range_it->second, start_value, end_value))
                 {
                     continue;
                 }
@@ -2206,31 +2216,37 @@ bool CHistoryTrafficStore::ExportRange(
                 {
                     std::wstring line;
                     std::wstring current_time_key;
-                    const auto start_value = ToFileTimeValue(day_range.start);
-                    const auto end_value = ToFileTimeValue(day_range.end);
+                    const auto date_key = FormatDateKey(cursor);
+                    std::wstring last_bucket;
+                    bool in_range{};
                     while (!write_failed && ReadUtf8Line(input, line))
                     {
                         std::wstring bucket_key;
                         std::wstring app_name;
                         TrafficAmount amount{};
-                        if (!TryReadDailyHistoryLine(FormatDateKey(cursor), line, m_appNameById, current_time_key, bucket_key, app_name, amount))
+                        if (!TryReadDailyHistoryLine(date_key, line, m_appNameById, current_time_key, bucket_key, app_name, amount))
                         {
                             error_message = L"A daily history file is invalid: " + daily_path.wstring();
                             write_failed = true;
                             break;
                         }
-                        if (!EnsureBucketTimeRange(bucket_key))
+                        if (bucket_key != last_bucket)
                         {
-                            continue;
+                            BucketTimeRange bounds{};
+                            if (!TryParseBucketTimeRange(bucket_key, bounds))
+                            {
+                                write_failed = true;
+                                break;
+                            }
+                            last_bucket = bucket_key;
+                            in_range = BucketIntersectsRange(bounds, start_value, end_value);
                         }
-                        const auto bucket_it = m_bucketTimeRangeByKey.find(bucket_key);
-                        if (bucket_it != m_bucketTimeRangeByKey.end() &&
-                            BucketIntersectsRange(bucket_it->second, start_value, end_value) &&
-                            !write_record(bucket_key, app_name, amount))
+                        if (in_range && !write_record(bucket_key, app_name, amount))
                         {
                             write_failed = true;
                         }
                     }
+                    if (!input.eof() || input.bad()) write_failed = true;
                 }
             }
             else
@@ -2259,6 +2275,7 @@ bool CHistoryTrafficStore::ExportRange(
     }
     if (write_failed)
     {
+        output.close();
         std::filesystem::remove(temporary, filesystem_error);
         if (error_message.empty())
         {
@@ -3711,6 +3728,11 @@ bool CHistoryTrafficStore::LoadState()
                 m_displayOptions.widgetTransparency = static_cast<int>(value);
             continue;
         }
+        if (type == L"widget_background")
+        {
+            ReadTabField(stream, m_displayOptions.widgetBackground);
+            continue;
+        }
         if (type == L"detail_placement" || type == L"widget_placement")
         {
             LONG fields[6]{};
@@ -3862,6 +3884,8 @@ bool CHistoryTrafficStore::SaveState() const
     if (!m_displayOptions.widgetTopmost) write(L"widget_topmost\t0");
     if (m_displayOptions.widgetTransparency)
         write(L"widget_transparency\t" + std::to_wstring(m_displayOptions.widgetTransparency));
+    if (!m_displayOptions.widgetBackground.empty())
+        write(L"widget_background\t" + SanitizeTsvField(m_displayOptions.widgetBackground));
     for (const bool widget : { false, true })
     {
         const auto& placement = m_savedPlacements[widget];

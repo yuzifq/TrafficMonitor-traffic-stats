@@ -23,9 +23,13 @@ public:
     void Show(HWND parent);
     void RefreshOptions();
     void SetWidgetVisible(bool visible);
+    void PreviewWidgetTransparency(int value);
+    bool PreviewWidgetBackground(const std::wstring& path, bool keepPreviousOnError = true);
+    void RestoreWidgetPreview(const CHistoryTrafficStore::DisplayOptions& options);
     bool IsWidgetVisible() const { return m_widget && IsWindowVisible(m_widget); }
     static bool EditOptions(HWND parent, const CProcNetPlugin& plugin,
-        CHistoryTrafficStore::DisplayLanguage language, CHistoryTrafficStore::DisplayOptions& options, std::wstring& adapter);
+        CHistoryTrafficStore::DisplayLanguage language, CHistoryTrafficStore::DisplayOptions& options,
+        std::wstring& adapter, CTrafficDetailWindow* preview);
     void ApplyTooltipNames(std::vector<CProcNetPlugin::AppTrafficEntry>& apps, int rows);
 
 private:
@@ -103,6 +107,7 @@ private:
     void DrawProgramRow(const DRAWITEMSTRUCT& item) const;
     void PaintWidget(HDC dc, RECT area);
     bool PresentWidget();
+    bool UpdateWidgetSkin(const std::wstring& path, SIZE size, bool keepPreviousOnError);
     void SetWidgetPassThrough(bool enabled);
     void ClearList();
     void SetListText(int row, int column, const wchar_t* text);
@@ -140,6 +145,9 @@ private:
     int m_widgetRateWidth{};
     int m_widgetRow{};
     int m_widgetTransparency{};
+    SIZE m_widgetSkinSize{};
+    std::wstring m_widgetSkinPath;
+    std::vector<DWORD> m_widgetSkin;
     HFONT m_widgetBoldFont{};
     HWND m_list;
     HWND m_compactIpList{};

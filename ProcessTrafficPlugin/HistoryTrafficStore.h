@@ -33,13 +33,15 @@ public:
         bool showWidget{ true };
         bool widgetTopmost{ true };
         int widgetTransparency{};
+        std::wstring widgetBackground;
 
         bool operator==(const DisplayOptions& other) const
         {
             return language == other.language && rows == other.rows &&
                 originalNames == other.originalNames && showTooltip == other.showTooltip && keepLogs == other.keepLogs &&
                 hideAnonymousPids == other.hideAnonymousPids && showWidget == other.showWidget &&
-                widgetTopmost == other.widgetTopmost && widgetTransparency == other.widgetTransparency;
+                widgetTopmost == other.widgetTopmost && widgetTransparency == other.widgetTransparency &&
+                widgetBackground == other.widgetBackground;
         }
     };
 

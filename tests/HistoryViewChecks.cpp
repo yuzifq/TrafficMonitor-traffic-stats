@@ -1,5 +1,6 @@
 #include <Windows.h>
 #include <CommCtrl.h>
+#include <CommDlg.h>
 #include <shellapi.h>
 #include <ShlObj.h>
 #include <algorithm>
@@ -49,6 +50,7 @@ RECT widgetHeaderProbe[3]{};
 int widgetHeaderMid[3]{};
 POINT widgetButtonProbe{ -1, -1 };
 DWORD widgetButtonFill{};
+std::wstring selectedWidgetSkin;
 BOOL WINAPI InspectWidgetFrame(HWND hwnd, HDC screen, POINT* destination, SIZE* size, HDC source,
     POINT* origin, COLORREF color, BLENDFUNCTION* blend, DWORD flags);
 
@@ -125,6 +127,12 @@ BOOL WINAPI TestDestroyIcon(HICON icon)
     if (!realIcons && icon) ++iconsDestroyed;
     return DestroyIcon(icon);
 }
+
+BOOL WINAPI TestGetOpenFileNameW(OPENFILENAMEW* file)
+{
+    if (selectedWidgetSkin.empty()) return FALSE;
+    return wcscpy_s(file->lpstrFile, file->nMaxFile, selectedWidgetSkin.c_str()) == 0;
+}
 }
 
 #define SHGetFileInfoW TestShellIcon
@@ -138,7 +146,9 @@ BOOL WINAPI TestDestroyIcon(HICON icon)
 #define ShellExecuteExW TestShellExecuteExW
 #define MessageBoxW TestMessageBoxW
 #define UpdateLayeredWindow InspectWidgetFrame
+#define GetOpenFileNameW TestGetOpenFileNameW
 #include "../ProcessTrafficPlugin/TrafficDetailWindow.cpp"
+#undef GetOpenFileNameW
 #undef UpdateLayeredWindow
 #undef MessageBoxW
 #undef ShellExecuteExW
@@ -231,10 +241,37 @@ HWND CreateHiddenWindow(CTrafficDetailWindow& view)
 
 void CaptureWindow(HWND hwnd, const std::filesystem::path& path);
 
+std::wstring MakeWidgetSkin(const std::filesystem::path& directory)
+{
+    std::filesystem::create_directories(directory);
+    const auto path = directory / L"\u80cc\u666f.bmp";
+    BITMAPFILEHEADER file{};
+    BITMAPINFOHEADER bitmap{ sizeof(bitmap) };
+    const unsigned char pixels[]{ 0, 64, 255, 255, 32, 0, 255, 32, 0, 0, 64, 255,
+        0, 64, 255, 255, 32, 0, 255, 32, 0, 0, 64, 255 };
+    file.bfType = 0x4d42;
+    file.bfOffBits = sizeof(file) + sizeof(bitmap);
+    file.bfSize = file.bfOffBits + sizeof(pixels);
+    bitmap.biWidth = 4;
+    bitmap.biHeight = 2;
+    bitmap.biPlanes = 1;
+    bitmap.biBitCount = 24;
+    bitmap.biSizeImage = sizeof(pixels);
+    std::ofstream output(path, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(&file), sizeof(file));
+    output.write(reinterpret_cast<const char*>(&bitmap), sizeof(bitmap));
+    output.write(reinterpret_cast<const char*>(pixels), sizeof(pixels));
+    output.close();
+    Check(static_cast<bool>(output), "Could not write the widget skin fixture");
+    return path.wstring();
+}
+
 void CheckTooltipOptions(CProcNetPlugin& plugin, const std::filesystem::path& fixture)
 {
     using Language = CHistoryTrafficStore::DisplayLanguage;
     plugin.m_historyStore.Initialize(fixture.wstring());
+    selectedWidgetSkin = MakeWidgetSkin(fixture);
+    Check(!LoadWidgetBackground(selectedWidgetSkin, 1, 1).empty(), "The native picker could not validate a supported image");
     plugin.m_networkStore.Initialize(fixture.wstring());
     plugin.m_networkCollector.Observe({ { L"options-adapter", L"Adapter fixture", 1, 0, 0, true, true } }, 1, 1000);
     plugin.m_detailWindow = std::make_unique<CTrafficDetailWindow>(plugin);
@@ -311,7 +348,7 @@ void CheckTooltipOptions(CProcNetPlugin& plugin, const std::filesystem::path& fi
                 GetWindowSubclass(slider, InputChromeProc, 2, &chrome) && chrome == TrackChrome;
             LONG previous_top = 0;
             for (const auto id : { kOptionsLanguageId, kAdapterComboId, kOptionsOriginalNamesId, kHidePidCheckId,
-                kOptionsRowsId, kOptionsShowTooltipId, kOptionsShowWidgetId, kTransparencySliderId, kOptionsKeepLogsId, IDOK })
+                kOptionsRowsId, kOptionsShowTooltipId, kOptionsShowWidgetId, kTransparencySliderId, kWidgetSkinBrowseId, kOptionsKeepLogsId, IDOK })
             {
                 RECT control{};
                 widget_options_ok = widget_options_ok && GetWindowRect(GetDlgItem(dialog, id), &control) &&
@@ -325,9 +362,15 @@ void CheckTooltipOptions(CProcNetPlugin& plugin, const std::filesystem::path& fi
             SendMessageW(dialog, WM_HSCROLL, TB_THUMBPOSITION, reinterpret_cast<LPARAM>(slider));
             wchar_t percent[8]{};
             GetDlgItemTextW(dialog, kTransparencyValueId, percent, ARRAYSIZE(percent));
+            SendMessageW(dialog, WM_COMMAND, kWidgetSkinBrowseId, 0);
+            wchar_t skin_name[32]{};
+            GetDlgItemTextW(dialog, kWidgetSkinNameId, skin_name, ARRAYSIZE(skin_name));
+            widget_options_ok = widget_options_ok && std::wstring_view(skin_name) == L"\u80cc\u666f.bmp" &&
+                IsWindowEnabled(GetDlgItem(dialog, kWidgetSkinResetId));
             Button_SetCheck(widget, BST_UNCHECKED);
             SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(kOptionsShowWidgetId, BN_CLICKED), reinterpret_cast<LPARAM>(widget));
-            widget_options_ok = widget_options_ok && !IsWindowVisible(slider) && std::wstring_view(percent) == L"35%";
+            widget_options_ok = widget_options_ok && !IsWindowVisible(slider) && !IsWindowVisible(GetDlgItem(dialog, kWidgetSkinBrowseId)) &&
+                std::wstring_view(percent) == L"35%";
             Button_SetCheck(GetDlgItem(dialog, kHidePidCheckId), BST_UNCHECKED);
             ComboBox_SetCurSel(GetDlgItem(dialog, kAdapterComboId), 1);
             PostMessageW(dialog, WM_COMMAND, IDOK, 0);
@@ -341,6 +384,7 @@ void CheckTooltipOptions(CProcNetPlugin& plugin, const std::filesystem::path& fi
             Button_SetCheck(GetDlgItem(dialog, kOptionsKeepLogsId), BST_UNCHECKED);
             Button_SetCheck(GetDlgItem(dialog, kHidePidCheckId), BST_CHECKED);
             ComboBox_SetCurSel(GetDlgItem(dialog, kAdapterComboId), 0);
+            SendMessageW(dialog, WM_COMMAND, kWidgetSkinResetId, 0);
             PostMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
         };
         Check(SetTimer(owner, 5, 10, handler) != 0, "Cannot drive options dialog");
@@ -354,7 +398,8 @@ void CheckTooltipOptions(CProcNetPlugin& plugin, const std::filesystem::path& fi
         "Anonymous PID hiding did not default on, or adapter choice did not save");
     edit(owner, false);
     SendMessageW(owner, WM_COMMAND, MAKEWPARAM(kOptionsButtonId, BN_CLICKED), reinterpret_cast<LPARAM>(view.m_optionsButton));
-    const CHistoryTrafficStore::DisplayOptions expected{ Language::Chinese, 10, true, false, true, false, false, true, 35 };
+    const CHistoryTrafficStore::DisplayOptions expected{ Language::Chinese, 10, true, false, true, false, false, true, 35, selectedWidgetSkin };
+    selectedWidgetSkin.clear();
     Check(plugin.GetDisplayOptions() == expected && view.GetSelectedLanguage() == Language::Chinese && !*host_entry.GetTooltipInfo(),
         "Details options cancellation did not preserve settings from the host entry");
     CHistoryTrafficStore reopened;
@@ -493,13 +538,15 @@ void CheckWidget(CProcNetPlugin& plugin, const std::filesystem::path& fixture)
     GetWindowRect(open, &button);
     GetWindowRect(pin, &pin_rect);
     GetWindowRect(settings, &settings_rect);
-    if (std::abs(button.left + button.right - bounds.left - bounds.right) > 1 || !close || !transparent)
-        std::cerr << "Widget bounds " << bounds.left << ',' << bounds.top << ',' << bounds.right << ',' << bounds.bottom <<
-            "; open " << button.left << ',' << button.top << ',' << button.right << ',' << button.bottom << '\n';
-    Check(std::abs(button.left + button.right - bounds.left - bounds.right) <= 1 &&
+    const bool valid_title = std::abs(button.left + button.right - bounds.left - bounds.right) <= 1 &&
         close && transparent && settings && settings_rect.left == pin_rect.right && settings_rect.top == pin_rect.top &&
-        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST),
-        "Widget did not default to pinned with a centered details button and both title tools");
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST);
+    if (!valid_title)
+        std::cerr << "Widget x=" << bounds.left << ".." << bounds.right << ", open x=" << button.left << ".." << button.right <<
+            ", pin right/top=" << pin_rect.right << '/' << pin_rect.top << ", settings left/top=" << settings_rect.left << '/' <<
+            settings_rect.top << ", controls=" << (!!close && !!transparent && !!settings) <<
+            ", topmost=" << !!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) << '\n';
+    Check(valid_title, "Widget did not default to pinned with a centered details button and both title tools");
     const auto dc = GetDC(hwnd);
     const auto old_font = SelectObject(dc, view.m_font);
     SIZE name_width{}, rate_width{};
@@ -683,18 +730,57 @@ void CheckWidget(CProcNetPlugin& plugin, const std::filesystem::path& fixture)
         "The close button or drag surface stopped responding at 100% transparency");
     Check(WindowFromPoint({ (settings_rect.left + settings_rect.right) / 2, (settings_rect.top + settings_rect.bottom) / 2 }) == settings,
         "The settings button was not clickable in click-through mode");
-    static bool widget_options_opened{};
-    widget_options_opened = false;
-    Check(SetTimer(hwnd, 5, 10, +[](HWND owner, UINT, UINT_PTR timer, DWORD) {
-        const auto dialog = GetLastActivePopup(owner);
-        if (!GetDlgItem(dialog, kOptionsRowsId)) return;
-        KillTimer(owner, timer);
-        widget_options_opened = true;
-        PostMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
-    }) != 0, "Could not monitor the widget options dialog");
-    click(settings);
-    KillTimer(hwnd, 5);
-    Check(widget_options_opened && !view.m_hwnd, "The widget settings button did not open plugin options directly");
+    static bool widget_options_opened{}, widget_preview_ok{}, commit_preview{};
+    selectedWidgetSkin = MakeWidgetSkin(fixture / L"preview");
+    const auto check_preview = [&](bool accept) {
+        widget_options_opened = widget_preview_ok = false;
+        commit_preview = accept;
+        Check(SetTimer(hwnd, 5, 10, +[](HWND owner, UINT, UINT_PTR timer, DWORD) {
+            const auto dialog = GetLastActivePopup(owner);
+            const auto slider = GetDlgItem(dialog, kTransparencySliderId);
+            if (!slider) return;
+            KillTimer(owner, timer);
+            widget_options_opened = true;
+            auto& options = *reinterpret_cast<OptionsDialogData*>(GetWindowLongPtrW(dialog, DWLP_USER));
+            SendMessageW(slider, TBM_SETPOS, TRUE, 50);
+            SendMessageW(dialog, WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, 50), reinterpret_cast<LPARAM>(slider));
+            const bool preview_drag = options.preview && options.preview->m_widgetTransparency == 50 &&
+                !options.preview->m_widgetBody && widgetBackground >> 24 == 128;
+            const auto default_background = widgetBackground;
+            SendMessageW(dialog, WM_COMMAND, kWidgetSkinBrowseId, 0);
+            const bool image_visible = options.preview && !options.preview->m_widgetSkin.empty() && widgetBackground != default_background;
+            SendMessageW(dialog, WM_COMMAND, kWidgetSkinResetId, 0);
+            const bool defaults_visible = options.preview && options.preview->m_widgetSkin.empty() && widgetBackground == default_background;
+            SendMessageW(dialog, WM_COMMAND, kWidgetSkinBrowseId, 0);
+            SendMessageW(slider, WM_KEYDOWN, VK_RIGHT, 0);
+            wchar_t label[8]{};
+            GetDlgItemTextW(dialog, kTransparencyValueId, label, ARRAYSIZE(label));
+            const auto saved = options.plugin.GetDisplayOptions();
+            widget_preview_ok = preview_drag && image_visible && defaults_visible && std::wstring_view(label) == L"51%" &&
+                options.preview->m_widgetTransparency == 51 && options.preview->m_widgetBody && widgetBackground >> 24 == 125 &&
+                !options.preview->m_widgetSkin.empty() && saved.widgetTransparency == 100 && saved.widgetBackground.empty();
+            if (commit_preview) PostMessageW(dialog, WM_COMMAND, IDOK, 0);
+            else PostMessageW(dialog, WM_CLOSE, 0, 0);
+        }) != 0, "Could not monitor the widget options dialog");
+        click(settings);
+        KillTimer(hwnd, 5);
+        Check(widget_options_opened && !view.m_hwnd && widget_preview_ok,
+            "The skin or transparency controls did not update the real widget before saving");
+        const int expected = accept ? 51 : 100;
+        const auto expected_skin = accept ? selectedWidgetSkin : std::wstring{};
+        CHistoryTrafficStore persisted;
+        persisted.Initialize(fixture.wstring());
+        const auto saved = persisted.GetDisplayOptions();
+        Check(view.m_widgetTransparency == expected && view.m_widgetSkinPath == expected_skin &&
+            saved.widgetTransparency == expected && saved.widgetBackground == expected_skin,
+            "Closing did not restore both previews or OK did not save them");
+    };
+    check_preview(false);
+    check_preview(true);
+    selectedWidgetSkin.clear();
+    auto default_skin = plugin.GetDisplayOptions();
+    default_skin.widgetBackground.clear();
+    Check(plugin.m_historyStore.SetDisplayOptions(default_skin), "Cannot reset the widget preview test fixture");
     Check(plugin.SaveWidgetOptions(true, false, hwnd, 100) && !view.m_widgetBody && !IsWindow(body),
         "Unpinning did not turn off click-through");
     SetWindowPos(behind, hwnd, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -708,6 +794,30 @@ void CheckWidget(CProcNetPlugin& plugin, const std::filesystem::path& fixture)
     RECT expanded{};
     GetWindowRect(hwnd, &expanded);
     Check(expanded.bottom - expanded.top > bounds.bottom - bounds.top, "The widget did not use the shared row count");
+    Check(view.PresentWidget(), "Could not render the default widget background");
+    const auto default_background = widgetBackground;
+    const auto skin = MakeWidgetSkin(fixture);
+    Check(LoadWidgetBackground(skin, UINT_MAX, 2).empty() && LoadWidgetBackground(skin, 8192, 8192).empty(),
+        "Oversized widget dimensions should be rejected before decoding");
+    const auto full = LoadWidgetBackground(skin, 4, 2);
+    const auto square = LoadWidgetBackground(skin, 2, 2);
+    Check(full.size() == 8 && square.size() == 4 && full[0] != full[1] &&
+        std::all_of(square.begin(), square.end(), [&](DWORD pixel) { return pixel == full[1]; }),
+        "The widget background stretched instead of taking a centered aspect-ratio crop");
+    options.widgetBackground = skin;
+    Check(plugin.m_historyStore.SetDisplayOptions(options), "Could not persist the widget background path");
+    view.SetWidgetVisible(true);
+    Check(view.PresentWidget() && widgetBackground != default_background && widgetInk == ink &&
+        view.m_widgetSkin.size() == static_cast<size_t>(expanded.right - expanded.left) * (expanded.bottom - expanded.top),
+        "A chosen background did not render beneath fully opaque text at widget size");
+    Check(plugin.SaveWidgetOptions(true, true, hwnd, 100) && view.PresentWidget() && view.m_widgetBody &&
+        widgetBackground >> 24 == 1 && widgetInk == ink, "The skin interfered with full transparency or click-through");
+    Check(plugin.SaveWidgetOptions(true, false, hwnd, 0), "Could not switch back from transparent skin mode");
+    view.SetWidgetVisible(false);
+    std::filesystem::remove(skin);
+    view.SetWidgetVisible(true);
+    Check(view.PresentWidget() && view.m_widgetSkin.empty() && widgetBackground == default_background,
+        "An unavailable background did not fall back to the default style");
     click(close);
     Check(!view.IsWidgetVisible() && !plugin.GetDisplayOptions().showWidget &&
         std::count_if(tooltip.begin(), tooltip.end(), [](wchar_t ch) { return ch == L'\n'; }) == 4 &&
