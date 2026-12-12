@@ -1909,13 +1909,13 @@ void CheckRetainedIpRows(CProcNetPlugin& plugin, const std::filesystem::path& fi
     const auto totals = store.GetIpTotals(range, alpha);
     Check(totals.size() == 2 && totals.at(L"203.0.113.2").rxBytes == 200 && totals.at(L"2001:db8::").txBytes == 2 &&
         store.GetIpTotals(range, beta).at(L"203.0.113.2").rxBytes == 40, "Current-minute IP bytes crossed application identity or were re-scaled");
-    Check(!std::filesystem::exists(first_minute), "IP data was written before the minute ended");
+    Check(std::filesystem::exists(first_minute), "First IP sample was not persisted");
     store.GetIpTotals(range, alpha);
     auto next = minute;
     next.wMinute = 1;
     store.UpdateIpHistory(bytes, next);
     Check(std::filesystem::exists(first_minute) &&
-        std::distance(std::filesystem::directory_iterator(daily), std::filesystem::directory_iterator()) == 1,
+        std::distance(std::filesystem::directory_iterator(daily), std::filesystem::directory_iterator()) == 2,
         "Multiple applications did not share the completed minute file");
     Check(store.GetIpTotals(range, alpha).at(L"203.0.113.2").rxBytes == 200 &&
         store.GetIpTotals({ minute, next }, alpha).at(L"203.0.113.2").rxBytes == 300,
@@ -1934,8 +1934,8 @@ void CheckRetainedIpRows(CProcNetPlugin& plugin, const std::filesystem::path& fi
     reopened.GetPreferredRange();
     const auto persisted = reopened.GetIpTotals(range, alpha);
     Check(persisted.at(L"203.0.113.2").rxBytes == 200 &&
-        reopened.GetIpTotals({ next, next }, alpha).empty() && reopened.GetAllTimeTotal().rxBytes == 770,
-        "Reopening did not preserve completed IP minutes independently of overall traffic");
+        reopened.GetIpTotals({ next, next }, alpha).at(L"203.0.113.2").rxBytes == 100 && reopened.GetAllTimeTotal().rxBytes == 770,
+        "Reopening did not preserve completed and open IP minutes independently of overall traffic");
     auto former = minute;
     former.wHour = 11; former.wMinute = 59;
     Check(reopened.GetIpTotals({ former, former }, alpha).empty(),
@@ -2245,6 +2245,9 @@ void CheckpointExitChild(CProcNetPlugin& plugin, const std::filesystem::path& fi
     CHistoryTrafficStore::AppTotalEntry first;
     first.appName = L"PID4294967293"; first.rxTotalBytes = 1234;
     Check(plugin.m_historyStore.Update({ first }) && plugin.m_historyStore.Checkpoint(true), "Cannot prime process checkpoint");
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    plugin.m_historyStore.UpdateIpHistory({ { L"crash-test", { { { 203, 0, 113, 9 }, 42, 7, 4 } } } }, now);
     plugin.m_networkStore.Initialize(fixture.wstring());
     plugin.m_networkCollector.SelectAdapter(L"UnavailableTestAdapter");
     const std::uint64_t base = 13359081600000ULL;
@@ -2306,6 +2309,8 @@ void CheckExitRecovery(const std::filesystem::path& fixture)
             if (app.appName == L"PID4294967293") { target.rxBytes += app.rxTotalBytes; target.txBytes += app.txTotalBytes; }
         Check(target.rxBytes == 1234 && target.txBytes == 5678,
             "Process checkpoint did not survive exit without a destructor exactly once");
+        Check(process.GetIpTotals(range, L"crash-test").at(L"203.0.113.9").rxBytes == 42,
+            "Current IP minute did not survive exit without a destructor exactly once");
         CNetworkTrafficStore network;
         network.Initialize(root.wstring());
         const auto total = network.GetAllTimeTotal();

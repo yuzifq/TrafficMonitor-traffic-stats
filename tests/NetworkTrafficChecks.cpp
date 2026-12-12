@@ -58,6 +58,34 @@ std::filesystem::path DailyFile(const std::filesystem::path& fixture)
     throw std::runtime_error("No daily network file");
 }
 
+void CheckTransientLocks(const std::filesystem::path& fixture)
+{
+    const auto base = Time(2026, 10, 16);
+    Store seed;
+    Check(seed.Initialize(fixture.wstring()) && seed.Add({base, base + 1000, 100, 10, L"A", false}) && seed.Flush(),
+        "Cannot seed network pending transaction");
+    const auto pending = fixture / L"network_traffic_history/pending.tsv";
+    auto lock = CreateFileW(pending.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(lock != INVALID_HANDLE_VALUE, "Cannot lock pending file");
+    Store store;
+    Check(!store.Initialize(fixture.wstring()), "Locked pending treated as empty");
+    store.Add({base + 60000, base + 61000, 50, 5, L"A", false});
+    store.Add({base + 120000, base + 121000, 25, 2, L"A", false});
+    Check(!store.Flush(true) && !store.Healthy(), "Locked checkpoint reported healthy");
+    CloseHandle(lock);
+    Check(store.Flush(true) && store.Flush(true) && store.Healthy() && store.GetAllTimeTotal().rxBytes == 175,
+        "Live intervals lost or replayed after unlocking pending");
+    Store reopened;
+    Check(reopened.Initialize(fixture.wstring()) && reopened.GetAllTimeTotal().rxBytes == 175, "Network recovery did not persist");
+    lock = CreateFileW(DailyFile(fixture).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(lock != INVALID_HANDLE_VALUE, "Cannot lock day");
+    Check(!reopened.GetRangeUtc(base, base + 1000).healthy, "Locked history reported healthy");
+    CloseHandle(lock);
+    const auto retry = reopened.GetRangeUtc(base, base + 1000);
+    Check(retry.healthy && retry.amount.rxBytes == 100 && retry.amount.txBytes == 10, "Failed network query was cached");
+    std::cout << "PASS: locked pending and day files, concurrent new intervals, retry and restart\n";
+}
+
 void CheckCollector()
 {
     Collector collector;
@@ -518,6 +546,7 @@ int wmain(int argc, wchar_t** argv)
             (L"network-checks-" + std::to_wstring(GetTickCount64())) / L"\u4e2d\u6587");
         CheckCollector();
         CheckRecentAdapterSelection();
+        CheckTransientLocks(fixture / L"locked");
         CheckReinitialize(fixture / L"reinitialize");
         CheckStore(fixture);
         CheckMidnight(fixture / L"rollover");

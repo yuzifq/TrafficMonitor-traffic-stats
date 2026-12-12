@@ -2,11 +2,13 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include "TrafficTypes.h"
 struct _SYSTEMTIME;
 
 namespace Utils
 {
+bool TryParseUInt64(std::wstring_view text, std::uint64_t& value);
 std::wstring FormatRate(std::uint64_t bytes_per_sec);
 std::wstring FormatBytes(std::uint64_t bytes);
 std::wstring FormatRemoteAddress(const Traffic::RemoteAmount& remote);

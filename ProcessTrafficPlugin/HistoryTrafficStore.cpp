@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <string_view>
 #include <type_traits>
@@ -88,71 +89,40 @@ bool IsSameAmount(
     return left.rxBytes == right.rxBytes && left.txBytes == right.txBytes;
 }
 
-bool TryParseUInt64(std::wstring_view text, std::uint64_t& value)
-{
-    if (text.empty())
-    {
-        return false;
-    }
-
-    std::uint64_t parsed = 0;
-    for (wchar_t ch : text)
-    {
-        if (ch < L'0' || ch > L'9')
-        {
-            return false;
-        }
-
-        const auto digit = static_cast<std::uint64_t>(ch - L'0');
-        if (parsed > ((std::numeric_limits<std::uint64_t>::max)() - digit) / 10)
-        {
-            return false;
-        }
-
-        parsed = parsed * 10 + digit;
-    }
-
-    value = parsed;
-    return true;
-}
+using Utils::TryParseUInt64;
 
 constexpr std::uint64_t kInvalidAppId = (std::numeric_limits<std::uint64_t>::max)();
 constexpr wchar_t kBase62Digits[] = L"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 std::wstring FormatStoredAppId(std::uint64_t value)
 {
-    std::wstring result;
+    wchar_t digits[11]; // 62^11 exceeds UINT64_MAX.
+    auto first = std::end(digits);
     do
     {
-        result.push_back(kBase62Digits[value % 62]);
+        *--first = kBase62Digits[value % 62];
         value /= 62;
     }
     while (value != 0);
-    std::reverse(result.begin(), result.end());
-    return result;
+    return { first, std::end(digits) };
 }
 
 bool TryParseStoredAppId(std::wstring_view text, std::uint64_t& app_id)
 {
-    if (text.empty())
-    {
-        return false;
-    }
+    // Canonical Base62 has no leading zero. Validate while decoding instead
+    // of allocating and encoding every field again on a historical scan.
+    if (text.empty() || text.size() > 11 || (text.size() > 1 && text.front() == L'0')) return false;
 
     std::uint64_t parsed = 0;
     for (const auto ch : text)
     {
-        const auto digit = std::wstring_view(kBase62Digits).find(ch);
-        if (digit == std::wstring_view::npos ||
-            parsed > ((std::numeric_limits<std::uint64_t>::max)() - digit) / 62)
-        {
-            return false;
-        }
-        parsed = parsed * 62 + static_cast<std::uint64_t>(digit);
-    }
-    if (FormatStoredAppId(parsed) != text)
-    {
-        return false;
+        unsigned digit;
+        if (ch >= L'0' && ch <= L'9') digit = ch - L'0';
+        else if (ch >= L'a' && ch <= L'z') digit = ch - L'a' + 10;
+        else if (ch >= L'A' && ch <= L'Z') digit = ch - L'A' + 36;
+        else return false;
+        if (parsed > (UINT64_MAX - digit) / 62) return false;
+        parsed = parsed * 62 + digit;
     }
     app_id = parsed;
     return true;
@@ -1341,6 +1311,9 @@ void CHistoryTrafficStore::Initialize(const std::wstring& base_dir)
     m_ipPrunedDay.clear();
     m_ipCutoffDay.clear();
     m_ipDiskCache = {};
+    ++m_ipRevision;
+    m_droppedIpBatches = 0;
+    m_ipReadHealthy = m_ipWriteHealthy = true;
     InvalidateCaches();
 }
 
@@ -1352,13 +1325,18 @@ std::wstring CHistoryTrafficStore::GetStorageDirectory() const
 
 namespace
 {
-bool PlainIpPath(const std::filesystem::path& path)
+bool PlainIpPath(const std::filesystem::path& path, bool* readable = nullptr)
 {
     const auto attributes = GetFileAttributesW(path.c_str());
+    if (readable && attributes == INVALID_FILE_ATTRIBUTES)
+    {
+        const auto error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) *readable = false;
+    }
     return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
-std::filesystem::path IpDayDirectory(std::filesystem::path root, const std::wstring& day, bool create = false)
+std::filesystem::path IpDayDirectory(std::filesystem::path root, const std::wstring& day, bool create, bool* readable = nullptr)
 {
     for (const auto& part : { day.substr(0, 4), day.substr(5, 2), day.substr(8, 2) })
     {
@@ -1369,7 +1347,7 @@ std::filesystem::path IpDayDirectory(std::filesystem::path root, const std::wstr
             std::filesystem::create_directory(root, error);
             if (error) return {};
         }
-        if (!PlainIpPath(root)) return {};
+        if (!PlainIpPath(root, readable)) return {};
     }
     return root;
 }
@@ -1398,7 +1376,8 @@ void PruneIpFiles(const std::filesystem::path& root, const std::wstring& cutoff)
         {
             const auto name = path.filename().wstring();
             SYSTEMTIME date{};
-            if (depth >= 3 || !PlainIpPath(path) || name.size() != (depth ? 2 : 4) || name.find_first_not_of(L"0123456789") != std::wstring::npos ||
+            std::uint64_t part{};
+            if (depth >= 3 || !PlainIpPath(path) || name.size() != (depth ? 2 : 4) || !TryParseUInt64(name, part) ||
                 (depth == 2 && (IpNestedDate(path) >= cutoff || !TryParseDateKey(IpNestedDate(path), date))))
                 file.disable_recursion_pending();
             continue;
@@ -1450,10 +1429,48 @@ bool AppendIpMinute(const std::filesystem::path& path, const std::string& block)
 }
 }
 
+bool CHistoryTrafficStore::SaveIpMinute(IpMinute& bucket)
+{
+    if (!bucket.dirty) return true;
+    const auto root = std::filesystem::path(m_baseDir) / L"ip_traffic_history";
+    std::error_code error;
+    std::filesystem::create_directories(root, error);
+    if (error || !PlainIpPath(root)) return false;
+    const auto directory = IpDayDirectory(root, GetDateKeyFromMinuteKey(bucket.key), true);
+    if (directory.empty()) return false;
+    auto time = GetTimeKeyFromMinuteKey(bucket.key);
+    time[2] = L'-';
+    std::string block;
+    for (const auto& app : bucket.apps)
+    {
+        const auto id = IpAppId(app.first);
+        for (const auto& ip : app.second)
+            if (ip.second.rxBytes || ip.second.txBytes)
+                block += WideToUtf8(id + L'\t' + ip.first + L'\t' +
+                    FormatStoredAppId(ip.second.rxBytes) + L'\t' + FormatStoredAppId(ip.second.txBytes)) + '\n';
+    }
+    if (!block.empty() && !AppendIpMinute(directory / (time + L".tsv"), block)) return false;
+
+    for (auto& cache : m_ipDiskCache)
+    {
+        if (bucket.key < cache.start || bucket.key > cache.end) continue;
+        const auto app = bucket.apps.find(cache.identity);
+        if (app != bucket.apps.end())
+            for (const auto& ip : app->second)
+                if (ip.second.rxBytes || ip.second.txBytes) AddAmount(cache.totals[ip.first], ip.second);
+    }
+    // Keep the minute's address set for the 64-IP limit, but never replay saved bytes.
+    for (auto& app : bucket.apps)
+        for (auto& ip : app.second) ip.second = {};
+    bucket.dirty = false;
+    bucket.lastWrite = GetTickCount64();
+    ++m_ipRevision;
+    return true;
+}
+
 void CHistoryTrafficStore::UpdateIpHistory(const Traffic::RemoteAmounts& bytes, const SYSTEMTIME& now, bool flush)
 {
     if (!m_loaded || m_baseDir.empty()) return;
-    const auto root = std::filesystem::path(m_baseDir) / L"ip_traffic_history";
     const auto minute = FormatMinuteTime(now);
     const auto day = GetDateKeyFromMinuteKey(minute);
     if (day != m_ipPrunedDay)
@@ -1462,21 +1479,36 @@ void CHistoryTrafficStore::UpdateIpHistory(const Traffic::RemoteAmounts& bytes, 
         SYSTEMTIME oldest = now;
         AddDays(oldest, -29);
         m_ipCutoffDay = FormatDateKey(oldest);
-        PruneIpFiles(root, m_ipCutoffDay);
+        PruneIpFiles(std::filesystem::path(m_baseDir) / L"ip_traffic_history", m_ipCutoffDay);
+        ++m_ipRevision;
+    }
+
+    // Retry old minutes before allocating a slot. Never evict unsaved data.
+    m_ipWriteHealthy = true;
+    IpMinute* current = nullptr;
+    IpMinute* empty = nullptr;
+    for (auto& bucket : m_ipMinutes)
+    {
+        if (bucket.key == minute) { current = &bucket; continue; }
+        if (!bucket.key.empty())
+        {
+            if (bucket.key < m_ipCutoffDay) m_droppedIpBatches += bucket.dirty;
+            else if (!SaveIpMinute(bucket)) { m_ipWriteHealthy = false; continue; }
+            bucket = {};
+        }
+        empty = &bucket;
     }
     if (!bytes.empty())
     {
-        auto bucket = std::find_if(m_ipMinutes.begin(), m_ipMinutes.end(), [&](const auto& value) { return value.key == minute; });
-        if (bucket == m_ipMinutes.end())
+        if (!current)
         {
-            bucket = std::min_element(m_ipMinutes.begin(), m_ipMinutes.end(),
-                [](const auto& left, const auto& right) { return left.key < right.key; });
-            bucket->apps.clear();
-            bucket->key = minute;
+            if (!empty) { ++m_droppedIpBatches; return; }
+            current = empty;
+            current->key = minute;
         }
         for (const auto& app : bytes)
         {
-            auto& totals = bucket->apps[app.first];
+            auto& totals = current->apps[app.first];
             for (const auto& remote : app.second)
             {
                 auto address = Utils::FormatRemoteAddress(remote);
@@ -1484,102 +1516,116 @@ void CHistoryTrafficStore::UpdateIpHistory(const Traffic::RemoteAmounts& bytes, 
                 AddAmount(totals[address], { remote.rx, remote.tx });
             }
         }
+        current->dirty = true;
     }
-    // Isolate write failures from ordinary history and bound buffered IP data.
-    for (auto& bucket : m_ipMinutes)
-    {
-        if (bucket.key.empty() || (!flush && bucket.key == minute)) continue;
-        const auto date = GetDateKeyFromMinuteKey(bucket.key);
-        if (date < m_ipCutoffDay) { bucket = {}; continue; }
-        std::error_code error;
-        std::filesystem::create_directories(root, error);
-        if (error || !PlainIpPath(root)) return;
-        const auto directory = IpDayDirectory(root, date, true);
-        if (directory.empty()) continue;
-        auto time = GetTimeKeyFromMinuteKey(bucket.key);
-        time[2] = L'-';
-        std::string block;
-        for (const auto& app : bucket.apps)
-        {
-            const auto id = IpAppId(app.first);
-            for (const auto& ip : app.second)
-                block += WideToUtf8(id + L'\t' + ip.first + L'\t' +
-                    FormatStoredAppId(ip.second.rxBytes) + L'\t' + FormatStoredAppId(ip.second.txBytes)) + '\n';
-        }
-        if (block.empty() || AppendIpMinute(directory / (time + L".tsv"), block))
-        {
-            auto& cache = m_ipDiskCache;
-            if (bucket.key >= cache.start && bucket.key <= cache.end)
-            {
-                const auto app = bucket.apps.find(cache.identity);
-                if (app != bucket.apps.end())
-                    for (const auto& ip : app->second) AddAmount(cache.totals[ip.first], ip.second);
-            }
-            bucket = {};
-        }
-    }
+    // API 7 has no guaranteed shutdown callback. Publish the first sample promptly
+    // and flush later deltas even when the traffic stops before the next minute.
+    if (current && (flush || !current->lastWrite || GetTickCount64() - current->lastWrite >= 9000))
+        m_ipWriteHealthy &= SaveIpMinute(*current);
 }
 
-CHistoryTrafficStore::IpTotals CHistoryTrafficStore::GetIpTotals(const DateTimeRange& range, const std::wstring& identity) const
+namespace
+{
+bool ReadIpRange(const std::filesystem::path& root, const std::wstring& identity,
+    const std::wstring& start, const std::wstring& after, const std::wstring& end, CHistoryTrafficStore::IpTotals& totals)
+{
+    bool readable = true;
+    if (!PlainIpPath(root, &readable)) return readable;
+    const auto prefix = WideToUtf8(IpAppId(identity)) + '\t';
+    SYSTEMTIME date{};
+    if (!TryParseDateKey((std::max)(start, after).substr(0, 10), date)) return false;
+    const auto last = end.substr(0, 10);
+    for (auto day = FormatDateKey(date); day <= last; day = FormatDateKey(date))
+    {
+        const auto directory = IpDayDirectory(root, day, false, &readable);
+        if (!directory.empty())
+        {
+            WIN32_FIND_DATAW file{};
+            const auto handle = FindFirstFileExW((directory / L"*.tsv").c_str(), FindExInfoBasic, &file,
+                FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (handle == INVALID_HANDLE_VALUE)
+            {
+                if (GetLastError() != ERROR_FILE_NOT_FOUND) readable = false;
+            }
+            else
+            {
+                const std::unique_ptr<void, decltype(&FindClose)> search(handle, FindClose);
+                do
+                {
+                    if (file.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+                    std::wstring time = file.cFileName;
+                    if (time.size() != 9 || time.compare(5, 4, L".tsv")) continue;
+                    time.resize(5);
+                    if (!IsIpMinuteName(time)) continue;
+                    time[2] = L':';
+                    const auto key = day + L" " + time;
+                    if (key < start || key <= after || key > end) continue;
+                    std::ifstream input(directory / file.cFileName, std::ios::binary);
+                    std::string row;
+                    while (std::getline(input, row))
+                    {
+                        if (input.eof()) { readable = false; break; } // Interrupted final row.
+                        if (row.compare(0, prefix.size(), prefix) == 0)
+                            AddIpFields(Utf8ToWide(row.substr(prefix.size())), totals);
+                    }
+                    if (!input.eof() || input.bad()) readable = false;
+                } while (FindNextFileW(handle, &file));
+                if (GetLastError() != ERROR_NO_MORE_FILES) readable = false;
+            }
+        }
+        if (!AddDays(date, 1)) break;
+    }
+    return readable;
+}
+}
+
+CHistoryTrafficStore::IpTotals CHistoryTrafficStore::GetIpTotals(const DateTimeRange& range,
+    const std::wstring& identity, std::unique_lock<std::mutex>* lock) const
 {
     IpTotals totals;
     if (identity.empty() || !m_loaded) return totals;
-    auto period = NormalizeRange(range);
+    const auto period = NormalizeRange(range);
     SYSTEMTIME today{}, oldest{};
     GetLocalTime(&today);
     oldest = today;
     AddDays(oldest, -29);
-    const auto cutoff = FormatDateKey(oldest);
-    const auto start = (std::max)(FormatMinuteTime(period.start), cutoff + L" 00:00");
+    const auto start = (std::max)(FormatMinuteTime(period.start), FormatDateKey(oldest) + L" 00:00");
     const auto end = (std::min)(FormatMinuteTime(period.end), FormatDateKey(today) + L" 23:59");
     if (start > end) return totals;
-    // Cache only completed disk data; live minute bytes are added after each lookup.
-    auto& cache = m_ipDiskCache;
-    if (cache.identity != identity || cache.start != start || end < cache.end)
+
+    // Stage reads outside the collector lock. If an append races the scan, repeat
+    // once under the lock rather than mixing live deltas with a stale snapshot.
+    for (;;)
     {
-        cache.identity = identity;
-        cache.start = start;
-        cache.end.clear();
-        cache.totals.clear();
-    }
-    const auto root = std::filesystem::path(m_baseDir) / L"ip_traffic_history";
-    if (end != cache.end && PlainIpPath(root))
-    {
-        const auto prefix = WideToUtf8(IpAppId(identity)) + '\t';
-        SYSTEMTIME date{};
-        TryParseDateKey((std::max)(start, cache.end).substr(0, 10), date);
-        const auto last_day = end.substr(0, 10);
-        for (auto day = FormatDateKey(date); day <= last_day; day = FormatDateKey(date))
+        auto& recent = m_ipDiskCache.front();
+        auto& other = m_ipDiskCache.back();
+        if (other.identity == identity && other.start == start) std::swap(recent, other);
+        const bool reuse = recent.identity == identity && recent.start == start && recent.end <= end;
+        totals = reuse ? recent.totals : IpTotals{};
+        const auto after = reuse ? recent.end : std::wstring{};
+        m_ipReadHealthy = true;
+        if (end == after) break;
+        const auto root = std::filesystem::path(m_baseDir) / L"ip_traffic_history";
+        const auto revision = m_ipRevision;
+        if (lock) lock->unlock();
+        const bool ok = ReadIpRange(root, identity, start, after, end, totals);
+        if (lock) lock->lock();
+        if (revision != m_ipRevision) { lock = nullptr; continue; }
+        m_ipReadHealthy = ok;
+        if (ok)
         {
-            const auto directory = IpDayDirectory(root, day);
-            if (!directory.empty())
-            {
-                std::error_code error;
-                for (std::filesystem::directory_iterator entry(directory, error), past; !error && entry != past; entry.increment(error))
-                {
-                    auto time = entry->path().stem().wstring();
-                    if (!IsIpMinuteName(time) || entry->path().extension() != L".tsv" || !PlainIpPath(entry->path())) continue;
-                    time[2] = L':';
-                    const auto key = day + L" " + time;
-                    if (key < start || key <= cache.end || key > end) continue;
-                    std::ifstream input(entry->path(), std::ios::binary);
-                    std::string row;
-                    while (std::getline(input, row) && !input.eof())
-                        if (row.compare(0, prefix.size(), prefix) == 0)
-                            AddIpFields(Utf8ToWide(row.substr(prefix.size())), cache.totals);
-                }
-            }
-            if (!AddDays(date, 1)) break;
+            if (recent.identity != identity || recent.start != start) other = std::move(recent);
+            recent = { identity, start, end, totals };
         }
+        break;
     }
-    cache.end = end;
-    totals = cache.totals;
     for (const auto& minute : m_ipMinutes)
     {
-        if (minute.key < start || minute.key > end) continue;
+        if (!minute.dirty || minute.key < start || minute.key > end) continue;
         const auto app_total = minute.apps.find(identity);
         if (app_total != minute.apps.end())
-            for (const auto& ip : app_total->second) AddAmount(totals[ip.first], ip.second);
+            for (const auto& ip : app_total->second)
+                if (ip.second.rxBytes || ip.second.txBytes) AddAmount(totals[ip.first], ip.second);
     }
     return totals;
 }
@@ -1594,6 +1640,7 @@ bool CHistoryTrafficStore::Update(const std::vector<AppTotalEntry>& apps)
         m_writeHealthy = false;
         return false;
     }
+    RotateBucketDay(bucket_key);
     if (m_currentMinuteKey.empty())
     {
         m_currentMinuteKey = bucket_key;
@@ -1690,12 +1737,14 @@ bool CHistoryTrafficStore::Update(const std::vector<AppTotalEntry>& apps)
 bool CHistoryTrafficStore::Checkpoint(bool force)
 {
     if (!m_loaded) return false;
-    if (!m_currentMinuteKey.empty() && m_currentMinuteKey.compare(0, 10, GetCurrentMinuteKey(), 0, 10) != 0)
+    const auto minute = GetCurrentMinuteKey();
+    if (!m_currentMinuteKey.empty() && m_currentMinuteKey.compare(0, 10, minute, 0, 10) != 0)
     {
         // Publish the last minute to its daily file even if the new day is idle.
         if (!FlushCurrentMinute()) { m_writeHealthy = false; return false; }
         InvalidateRangeCache();
     }
+    RotateBucketDay(minute);
     const auto now = GetTickCount64();
     bool healthy = true;
     // Leave one scheduler period before the ten-second persistence target.
@@ -1706,7 +1755,11 @@ bool CHistoryTrafficStore::Checkpoint(bool force)
     }
     if (m_stateDirty && healthy)
     {
-        if (SaveState()) m_stateDirty = false;
+        if (SaveState())
+        {
+            m_stateDirty = false;
+            if (m_currentMinuteKey.empty()) ClearCheckpoint();
+        }
         else healthy = false;
     }
     m_writeHealthy = healthy;
@@ -2010,7 +2063,7 @@ std::vector<CHistoryTrafficStore::AppTotalEntry> CHistoryTrafficStore::GetRangeA
     m_historyReadHealthy &= m_rangeHealthy;
     m_cachedRangeApps = result;
     m_cachedRangeTotal = total;
-    m_rangeCacheValid = true;
+    m_rangeCacheValid = m_rangeHealthy;
     return result;
 }
 
@@ -2760,16 +2813,31 @@ bool CHistoryTrafficStore::EnsureCompletedSummaries()
     return true;
 }
 
-void CHistoryTrafficStore::Load()
+CHistoryTrafficStore::TrafficAmount CHistoryTrafficStore::LoadBucketDay(const SYSTEMTIME& date)
 {
+    m_bucketDay = FormatDateKey(date);
     m_bucketByApp.clear();
     m_bucketTimeRangeByKey.clear();
     InvalidateRangeCache();
     TrafficAmount loaded_total{};
     m_currentDayHealthy = true;
+    LoadHistoryFile(DailyHistoryPath(m_historyDir, date).wstring(), loaded_total);
+    return loaded_total;
+}
+
+void CHistoryTrafficStore::RotateBucketDay(const std::wstring& minute)
+{
+    // The preceding minute is durable before rotation. Reload on clock rollback too.
+    if (minute.compare(0, 10, m_bucketDay) == 0) return;
+    SYSTEMTIME date{};
+    if (TryParseDateKey(minute.substr(0, 10), date)) LoadBucketDay(date);
+}
+
+void CHistoryTrafficStore::Load()
+{
     SYSTEMTIME today{};
     GetLocalTime(&today);
-    LoadHistoryFile(DailyHistoryPath(m_historyDir, today).wstring(), loaded_total);
+    const auto loaded_total = LoadBucketDay(today);
     if (!m_hasPersistedAllTime)
     {
         m_cachedAllTimeTotal = loaded_total;
@@ -2799,14 +2867,16 @@ void CHistoryTrafficStore::Load()
         m_cachedAllTimeTotal = {};
     }
 
-    if (!m_hasPersistedAllTime || m_allTimeRecoveryFormat < kCurrentAllTimeRecoveryFormat)
+    // Older builds could remove the committed checkpoint before publishing state.
+    const bool stale_state = m_statePendingCommit && m_statePendingCommit <= committed_id && !m_currentCommitId;
+    if (!m_hasPersistedAllTime || m_allTimeRecoveryFormat < kCurrentAllTimeRecoveryFormat || stale_state)
     {
         const auto stored_total = CalculateStoredHistoryTotal();
         m_cachedAllTimeTotal.rxBytes = (std::max)(m_cachedAllTimeTotal.rxBytes, stored_total.rxBytes);
         m_cachedAllTimeTotal.txBytes = (std::max)(m_cachedAllTimeTotal.txBytes, stored_total.txBytes);
         m_allTimeCacheValid = true;
         m_hasPersistedAllTime = true;
-        m_allTimeRecoveryFormat = kCurrentAllTimeRecoveryFormat;
+        m_allTimeRecoveryFormat = m_historyReadHealthy ? kCurrentAllTimeRecoveryFormat : 0;
         if (!SaveState())
         {
             m_stateDirty = true;
@@ -3149,6 +3219,8 @@ bool CHistoryTrafficStore::AddMinuteFileTotals(
     std::wstring line;
     std::wstring current_time_key;
     std::unordered_map<std::wstring, TrafficAmount> file_totals;
+    std::wstring previous;
+    BucketTimeRange bucket_range{};
     while (ReadUtf8Line(input, line))
     {
         if (line.empty()) continue;
@@ -3159,13 +3231,12 @@ bool CHistoryTrafficStore::AddMinuteFileTotals(
         {
             return false;
         }
-        if (!EnsureBucketTimeRange(bucket_key))
+        if (previous != bucket_key)
         {
-            return false;
+            if (!TryParseBucketTimeRange(bucket_key, bucket_range)) return false;
+            previous = bucket_key;
         }
-        const auto bucket_range = m_bucketTimeRangeByKey.find(bucket_key);
-        if (bucket_range == m_bucketTimeRangeByKey.end() ||
-            !BucketIntersectsRange(bucket_range->second, range_start, range_end))
+        if (!BucketIntersectsRange(bucket_range, range_start, range_end))
         {
             continue;
         }
@@ -3380,6 +3451,7 @@ void CHistoryTrafficStore::LoadCheckpoint()
         m_checkpointBlocked = true;
         return;
     }
+    input.close(); // Release the Windows sharing lock before retiring this checkpoint.
     SYSTEMTIME minute_start{};
     SYSTEMTIME minute_end{};
     if ((entries.empty() && !m_currentEngine.sources && !m_currentEngine.confidence) ||
@@ -3426,6 +3498,9 @@ void CHistoryTrafficStore::LoadCheckpoint()
             return;
         }
     }
+    // Let Load quarantine a missing newer transaction before the stale
+    // checkpoint can replace its state file or enter the live minute cache.
+    if (m_statePendingCommit > committed_id && m_currentCommitId < m_statePendingCommit) return;
     if (!m_legacyCheckpoint && committed_id > m_currentCommitId)
     {
         ClearCheckpoint();
@@ -3439,7 +3514,7 @@ void CHistoryTrafficStore::LoadCheckpoint()
         (m_legacyCheckpoint && DailyHistoryEndsWithBlock(m_historyDir, minute_key, m_appNameById, entries)))
     {
         m_currentMinuteKey = minute_key;
-        if (!AppendEngineMetadata())
+        if (m_legacyCheckpoint && !AppendEngineMetadata())
         {
             m_currentMinuteTotals = entries;
             m_writeHealthy = false;
@@ -3447,11 +3522,8 @@ void CHistoryTrafficStore::LoadCheckpoint()
         }
         m_currentMinuteKey.clear();
         m_currentEngine = {};
-        ClearCheckpoint();
-        if (!SaveState())
-        {
-            LogHistoryIoFailure(L"SaveState", m_stateFilePath, GetLastError());
-        }
+        m_currentCommitId = 0;
+        SaveCommittedState();
         return;
     }
 
@@ -3543,7 +3615,7 @@ bool CHistoryTrafficStore::FlushCurrentMinute()
         m_currentCommitId = 0;
         m_legacyCheckpoint = false;
         m_currentEngine = {};
-        ClearCheckpoint();
+        if (!m_stateDirty) ClearCheckpoint();
         return true;
     }
 
@@ -3566,6 +3638,8 @@ bool CHistoryTrafficStore::FlushCurrentMinute()
     const bool already_appended =
         (ReadCommittedMinute(m_checkpointCommitPath, committed_minute, &committed_id) &&
             committed_minute == m_currentMinuteKey && committed_id == m_currentCommitId);
+    // RecoverAppend publishes both the metadata and the commit marker for
+    // nonempty minutes. Only a gap-only minute has no raw append journal.
     if (!already_appended && !entries.empty() && !AppendHistoryEntries(m_currentMinuteKey, entries))
     {
         if (!SaveCheckpoint())
@@ -3574,29 +3648,39 @@ bool CHistoryTrafficStore::FlushCurrentMinute()
         }
         return false;
     }
-    if (!AppendEngineMetadata()) return false;
-
-    if (!WriteCommittedMinute(m_checkpointCommitPath, m_currentMinuteKey, m_currentCommitId))
+    if (!already_appended && entries.empty() && (!AppendEngineMetadata() ||
+        !WriteCommittedMinute(m_checkpointCommitPath, m_currentMinuteKey, m_currentCommitId)))
     {
         LogHistoryIoFailure(L"ReplaceMinuteCommit", m_checkpointCommitPath, GetLastError());
         return false;
     }
 
-    ClearCheckpoint();
     m_currentMinuteKey.clear();
     m_currentMinuteTotals.clear();
     m_currentCommitId = 0;
     m_legacyCheckpoint = false;
     m_currentEngine = {};
     m_lastCheckpointTick = 0;
+    SaveCommittedState();
+    return true;
+}
+
+void CHistoryTrafficStore::SaveCommittedState()
+{
+    // The commit marker prevents replay; keep its cumulative checkpoint until
+    // the state file has been durably replaced, including during crash recovery.
     if (!SaveState())
     {
         m_stateDirty = true;
         m_writeHealthy = false;
         LogHistoryIoFailure(L"SaveState", m_stateFilePath, GetLastError());
     }
-    else m_stateDirty = false;
-    return true;
+    else
+    {
+        m_stateDirty = false;
+        m_statePendingCommit = 0;
+        ClearCheckpoint();
+    }
 }
 
 void CHistoryTrafficStore::ClearCheckpoint() const
@@ -3761,23 +3845,13 @@ bool CHistoryTrafficStore::LoadState()
             continue;
         }
 
-        if (type == L"history_migration_format")
+        if (type == L"history_migration_format" || type == L"all_time_recovery_format")
         {
             std::wstring value_text;
-            if (ReadTabField(stream, value_text))
-            {
-                m_historyMigrationFormat = (std::max)(0, _wtoi(value_text.c_str()));
-            }
-            continue;
-        }
-
-        if (type == L"all_time_recovery_format")
-        {
-            std::wstring value_text;
-            if (ReadTabField(stream, value_text))
-            {
-                m_allTimeRecoveryFormat = (std::max)(0, _wtoi(value_text.c_str()));
-            }
+            std::uint64_t value{};
+            auto& target = type == L"history_migration_format" ? m_historyMigrationFormat : m_allTimeRecoveryFormat;
+            target = ReadTabField(stream, value_text) && TryParseUInt64(value_text, value) && value <= INT_MAX ?
+                static_cast<int>(value) : 0;
             continue;
         }
 

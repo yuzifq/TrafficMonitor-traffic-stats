@@ -2382,7 +2382,7 @@ void CTrafficDetailWindow::UpdateSummaryContent() const
             cell(1, column + 1) = GetLocalizedText(language, column % 2 ? upload : download);
             const auto& amount = amounts[i][column / 2];
             const bool available = i ? (column >= 2 ? m_totals.processAllAvailable : m_totals.processAvailable) :
-                column >= 2 || m_totals.networkAvailable;
+                (column >= 2 ? m_totals.networkAllAvailable : m_totals.networkAvailable);
             cell(i + 2, column + 1) = bytes(column % 2 ? amount.txBytes : amount.rxBytes, available);
         }
         const auto& range = amounts[1 - i][0];
@@ -2391,7 +2391,7 @@ void CTrafficDetailWindow::UpdateSummaryContent() const
             LocalizedText{ L"Process range total: ", L"进程区间总量: " }) +
             bytes(range.rxBytes + range.txBytes, i ? m_totals.networkAvailable : m_totals.processAvailable);
         cell(i + 5, 1) = GetLocalizedText(language, { L"All-time total: ", L"累计总量: " }) +
-            bytes(all.rxBytes + all.txBytes, i || m_totals.processAllAvailable);
+            bytes(all.rxBytes + all.txBytes, i ? m_totals.networkAllAvailable : m_totals.processAllAvailable);
     }
     const int values_left = layout.left + layout.labelWidth, values_width = layout.right - values_left;
     const int groups[] = { values_left, values_left + values_width / 2, layout.right };

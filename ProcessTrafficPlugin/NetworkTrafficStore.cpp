@@ -163,7 +163,7 @@ bool CNetworkTrafficStore::Initialize(const std::wstring& base_dir)
 {
     const auto root = std::filesystem::path(base_dir) / L"network_traffic_history";
     if (base_dir.empty()) return false;
-    if (m_root == root) return m_writeHealthy;
+    if (m_root == root) return m_recoveryPending ? Flush() : m_writeHealthy;
     // A failed flush still owns pending bytes in the old root. Do not clear them.
     if (!m_root.empty() && !Flush(true)) return false;
     m_root = root;
@@ -174,7 +174,8 @@ bool CNetworkTrafficStore::Initialize(const std::wstring& base_dir)
     m_cachedRecords.clear();
     m_nextId = 1;
     m_writeHealthy = true;
-    m_checkpointCorrupt = false;
+    m_recoveryPending = false;
+    m_droppedIntervals = 0;
     m_dirty = false;
     m_lastCheckpoint = 0;
     std::error_code error;
@@ -197,7 +198,8 @@ bool CNetworkTrafficStore::Initialize(const std::wstring& base_dir)
         else { m_days[key] = {}; RefreshDay(key); }
         m_nextId = (std::max)(m_nextId, m_days[key].lastId + 1);
     }
-    RecoverCheckpoint();
+    m_recoveryPending = !RecoverCheckpoint();
+    if (m_recoveryPending) return m_writeHealthy = false;
     if (!m_pending.empty()) Flush();
     return m_writeHealthy;
 }
@@ -303,13 +305,13 @@ bool CNetworkTrafficStore::SetPreferredAdapter(const std::wstring& id)
     const auto text = NarrowId(id);
     if (!AtomicWrite(m_root / L"adapter.txt", text.data(), text.size())) { m_writeHealthy = false; return false; }
     m_preferredAdapter = id;
-    if (!m_checkpointCorrupt && !m_dirty && m_pending.empty()) m_writeHealthy = true;
+    if (!m_recoveryPending && !m_dirty && m_pending.empty()) m_writeHealthy = true;
     return true;
 }
 
 bool CNetworkTrafficStore::SaveCheckpoint()
 {
-    if (m_root.empty() || m_checkpointCorrupt) return false;
+    if (m_root.empty() || m_recoveryPending) return false;
     std::string text = "network\t1\n";
     for (const auto& record : m_pending) text += Encode(record);
     if (m_current) text += Encode(*m_current);
@@ -318,39 +320,43 @@ bool CNetworkTrafficStore::SaveCheckpoint()
     return m_writeHealthy;
 }
 
-void CNetworkTrafficStore::RecoverCheckpoint()
+bool CNetworkTrafficStore::RecoverCheckpoint()
 {
     const auto path = m_root / L"pending.tsv";
     std::ifstream input(path, std::ios::binary);
     if (!input)
     {
         std::error_code error;
-        if (std::filesystem::exists(path, error) || error) m_writeHealthy = !(m_checkpointCorrupt = true);
-        return;
+        return !std::filesystem::exists(path, error) && !error;
     }
+    // Stage the entire read: transient sharing / I/O failures must not consume
+    // a prefix or allow incoming samples to overwrite the old checkpoint.
+    std::vector<Record> recovered;
     std::string line;
-    m_checkpointCorrupt = !std::getline(input, line) || line != "network\t1";
+    bool corrupt = !std::getline(input, line) || line != "network\t1";
     U64 previous{};
-    while (!m_checkpointCorrupt && std::getline(input, line))
+    while (!corrupt && std::getline(input, line))
     {
         Record record;
         if (input.eof() || !Decode(line, record) || record.id <= previous)
-        { m_writeHealthy = false; m_checkpointCorrupt = true; break; }
+        { corrupt = true; break; }
         previous = record.id;
-        m_nextId = (std::max)(m_nextId, record.id + 1);
-        m_pending.push_back(std::move(record));
+        recovered.push_back(std::move(record));
     }
-    if (input.bad()) { m_writeHealthy = false; m_checkpointCorrupt = true; return; }
+    if (input.bad() || (input.fail() && !input.eof())) return false;
     input.close();
-    if (m_checkpointCorrupt)
-    {
-        // Each complete record has its own checksum. Keep only the validated
-        // prefix, preserving the original file before any retry can replace it.
-        if (!Utils::QuarantineHistoryFile(path.wstring())) { m_writeHealthy = false; return; }
-        m_checkpointCorrupt = false;
-        m_writeHealthy = true;
-    }
+    if (previous == UINT64_MAX) return false;
+    auto next = (std::max)(m_nextId, previous + 1);
+    if (UINT64_MAX - next < m_pending.size() + (m_current ? 1 : 0)) return false;
+    if (corrupt && !Utils::QuarantineHistoryFile(path.wstring())) return false;
+    // Only live samples collected while blocked have provisional IDs.
+    for (auto& record : m_pending) record.id = next++;
+    if (m_current) m_current->id = next++;
+    m_nextId = next;
+    for (auto it = recovered.rbegin(); it != recovered.rend(); ++it)
+        m_pending.push_front(std::move(*it));
     m_dirty = true;
+    return true;
 }
 
 bool CNetworkTrafficStore::Append(const Record& record)
@@ -414,7 +420,12 @@ bool CNetworkTrafficStore::Add(const CNetworkTrafficCollector::Interval& interva
     }
     else
     {
-        if (!m_nextId) return false;
+        // Bound memory during a prolonged disk outage, without evicting old data.
+        if (!m_nextId || (m_pending.size() >= 4096 && !Flush()))
+        {
+            ++m_droppedIntervals;
+            return m_writeHealthy = false;
+        }
         if (m_current) m_pending.push_back(std::move(*m_current));
         Record record;
         static_cast<CNetworkTrafficCollector::Interval&>(record) = interval;
@@ -429,7 +440,13 @@ bool CNetworkTrafficStore::Add(const CNetworkTrafficCollector::Interval& interva
 
 bool CNetworkTrafficStore::Flush(bool finish_current)
 {
-    if (m_root.empty() || m_checkpointCorrupt) return false;
+    if (m_root.empty()) return false;
+    if (m_recoveryPending)
+    {
+        if (!RecoverCheckpoint()) return false;
+        m_recoveryPending = false;
+        m_writeHealthy = true;
+    }
     if (finish_current && m_current) { m_pending.push_back(std::move(*m_current)); m_current.reset(); m_dirty = true; }
     if ((m_dirty || !m_pending.empty()) && !SaveCheckpoint()) return false;
     while (!m_pending.empty())
@@ -499,8 +516,12 @@ CNetworkTrafficStore::Query CNetworkTrafficStore::GetRangeUtc(U64 start, U64 end
         }
         if (m_cachedDay != key || m_cachedSize != day.size || m_cachedWrite != day.writeTime)
         {
-            result.healthy &= ReadDay(key, m_cachedRecords);
-            m_cachedDay = key; m_cachedSize = day.size; m_cachedWrite = day.writeTime;
+            m_cachedDay.clear();
+            if (ReadDay(key, m_cachedRecords))
+            {
+                m_cachedDay = key; m_cachedSize = day.size; m_cachedWrite = day.writeTime;
+            }
+            else result.healthy = false;
         }
         for (const auto& record : m_cachedRecords) add_record(record);
     }

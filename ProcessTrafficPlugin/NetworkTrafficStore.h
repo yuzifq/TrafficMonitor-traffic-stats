@@ -34,6 +34,7 @@ public:
     const std::wstring& GetPreferredAdapter() const { return m_preferredAdapter; }
     bool SetPreferredAdapter(const std::wstring& id);
     bool Healthy() const { return m_writeHealthy; }
+    std::uint64_t DroppedIntervals() const { return m_droppedIntervals; }
     bool IsManagedPath(const std::wstring& path) const;
     static bool RangeBounds(const Range& range, std::uint64_t& start_ms, std::uint64_t& end_ms);
 
@@ -58,7 +59,7 @@ private:
     void SaveSummary(const std::wstring& key, const Day& day) const;
     bool SaveCheckpoint();
     bool Append(const Record& record);
-    void RecoverCheckpoint();
+    bool RecoverCheckpoint();
 
     std::filesystem::path m_root;
     mutable std::map<std::wstring, Day> m_days;
@@ -73,5 +74,6 @@ private:
     ULONGLONG m_lastCheckpoint{};
     bool m_dirty{};
     bool m_writeHealthy{ true };
-    bool m_checkpointCorrupt{};
+    bool m_recoveryPending{};
+    std::uint64_t m_droppedIntervals{};
 };

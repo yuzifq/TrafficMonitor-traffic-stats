@@ -38,7 +38,7 @@ public:
     struct TotalsSummary
     {
         CHistoryTrafficStore::TrafficAmount networkRange, networkAll, processRange, processAll;
-        bool networkAvailable{}, processAvailable{}, processAllAvailable{};
+        bool networkAvailable{}, processAvailable{}, processAllAvailable{}, networkAllAvailable{};
     };
 
     static CProcNetPlugin& Instance();

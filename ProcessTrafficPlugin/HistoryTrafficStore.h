@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -77,7 +78,11 @@ public:
     };
     using IpTotals = std::map<std::wstring, TrafficAmount>;
     void UpdateIpHistory(const Traffic::RemoteAmounts& bytes, const SYSTEMTIME& now, bool flush = false);
-    IpTotals GetIpTotals(const DateTimeRange& range, const std::wstring& identity) const;
+    IpTotals GetIpTotals(const DateTimeRange& range, const std::wstring& identity,
+        std::unique_lock<std::mutex>* lock = nullptr) const;
+    bool IsIpWriteHealthy() const { return m_ipWriteHealthy; }
+    bool IsIpReadHealthy() const { return m_ipReadHealthy; }
+    std::uint64_t DroppedIpBatches() const { return m_droppedIpBatches; }
     struct EngineMetadata
     {
         std::uint64_t cutover{}, firstEvent{}, lastEvent{}, minutes{};
@@ -119,6 +124,8 @@ private:
     bool RequiresAppDictionary() const;
     bool EnsureCompletedSummaries();
     void Load();
+    TrafficAmount LoadBucketDay(const SYSTEMTIME& date);
+    void RotateBucketDay(const std::wstring& minute);
     TrafficAmount CalculateStoredHistoryTotal() const;
     bool LoadAppDictionary();
     bool SaveAppDictionary() const;
@@ -133,6 +140,7 @@ private:
     bool SaveCheckpoint();
     bool EnsureCommitId();
     bool FlushCurrentMinute();
+    void SaveCommittedState();
     bool AppendEngineMetadata();
     bool RecoverAppend();
     void ClearCheckpoint() const;
@@ -143,14 +151,21 @@ private:
     {
         std::wstring key;
         std::map<std::wstring, IpTotals> apps;
+        ULONGLONG lastWrite{};
+        bool dirty{};
     };
-    std::array<IpMinute, 3> m_ipMinutes;
+    bool SaveIpMinute(IpMinute& bucket);
+    std::array<IpMinute, 8> m_ipMinutes;
     std::wstring m_ipPrunedDay, m_ipCutoffDay;
-    mutable struct IpDiskCache
+    std::uint64_t m_ipRevision{}, m_droppedIpBatches{};
+    bool m_ipWriteHealthy{ true };
+    mutable bool m_ipReadHealthy{ true };
+    struct IpDiskCache
     {
         std::wstring identity, start, end;
         IpTotals totals;
-    } m_ipDiskCache;
+    };
+    mutable std::array<IpDiskCache, 2> m_ipDiskCache;
 
     static DateTimeRange GetDefaultRange();
     static DateTimeRange NormalizeRange(const DateTimeRange& range);
@@ -178,6 +193,7 @@ private:
     std::wstring m_checkpointCommitPath;
     bool m_loaded{ false };
     std::unordered_map<std::wstring, BucketAppMap> m_bucketByApp;
+    std::wstring m_bucketDay;
     std::wstring m_currentMinuteKey;
     BucketAppMap m_currentMinuteTotals;
     std::uint64_t m_currentCommitId{};

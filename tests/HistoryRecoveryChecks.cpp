@@ -93,6 +93,8 @@ void CrossMidnightRanges(const std::filesystem::path& fixture)
         total.rxBytes == 135 && total.txBytes == 247, "A cross-midnight query counted cached previous-day bytes twice");
     Check(store.GetRangeTotal(yesterday).rxBytes == 130 && store.GetRangeTotal(today).rxBytes == 5,
         "Fixing the cross-midnight query changed either single-day total");
+    Check(store.m_bucketByApp.size() == 1 && store.m_bucketTimeRangeByKey.size() == 1,
+        "Old minutes remained in memory after midnight or a historical query");
     Check(store.GetAllTimeTotal().rxBytes == 135 && store.GetAllTimeTotal().txBytes == 247,
         "Cross-midnight queries changed all-time traffic");
 
@@ -100,6 +102,7 @@ void CrossMidnightRanges(const std::filesystem::path& fixture)
     Check(store.Update({ App(11, 13) }), "Cannot seed a minute for the idle rollover");
     ++fakeNow.wDay; fakeNow.wHour = fakeNow.wMinute = 0;
     Check(store.Checkpoint(true) && store.m_currentMinuteKey.empty(), "Idle rollover left the old minute uncommitted");
+    Check(store.m_bucketByApp.empty() && store.m_bucketTimeRangeByKey.empty(), "Idle rollover retained yesterday's cache");
     const CHistoryTrafficStore::DateTimeRange extended{ yesterday.start, Day().end };
     const auto idle = store.GetRangeTotal(extended);
     CHistoryTrafficStore reopened;
@@ -107,6 +110,9 @@ void CrossMidnightRanges(const std::filesystem::path& fixture)
     const auto recovered = reopened.GetRangeTotal(extended);
     Check(idle.rxBytes == 146 && idle.txBytes == 260 && recovered.rxBytes == idle.rxBytes && recovered.txBytes == idle.txBytes,
         "Idle rollover or reopening lost or duplicated the final minute before midnight");
+    fakeNow = today.start;
+    Check(store.Update({App(2, 3)}) && store.GetRangeTotal(today).rxBytes == 18 &&
+        store.GetAllTimeTotal().rxBytes == 148, "Clock rollback failed to reload committed buckets");
     fakeNow = original_now;
     std::cout << "PASS: continuous and idle midnight rollover, single-day totals, ranking, and restart agreement\n";
 }
@@ -319,6 +325,129 @@ void IoFailure(const std::filesystem::path& fixture, bool state_failure)
         "Recovered checkpoint/state replayed an already applied delta");
     std::cout << "PASS: " << (state_failure ? "state" : "checkpoint") << " failure, truthful RAM acknowledgment and idle durable retry\n";
 }
+void StateFailureAtMidnight(const std::filesystem::path& fixture, bool legacy)
+{
+    const auto original = fakeNow;
+    const auto range = Day();
+    CHistoryTrafficStore store;
+    store.Initialize(fixture.wstring());
+    Check(store.Update({App(100, 10)}) && store.Checkpoint(true), "Cannot seed state recovery");
+    const auto block = fixture / L"app_traffic_state.tsv.new";
+    const auto checkpoint = fixture / L"app_traffic_history/current.tmp";
+    std::filesystem::create_directory(block);
+    Check(store.Update({App(50, 5)}) && !store.Checkpoint(true), "State write should be blocked");
+    ++fakeNow.wDay;
+    fakeNow.wHour = fakeNow.wMinute = 0;
+    Check(!store.Checkpoint(true) && std::filesystem::exists(checkpoint), "Lost checkpoint before state was durable");
+    if (legacy) std::filesystem::remove(checkpoint);
+    else
+    {
+        CHistoryTrafficStore interrupted;
+        interrupted.Initialize(fixture.wstring());
+        Check(interrupted.GetAllTimeTotal().rxBytes == 150 && std::filesystem::exists(checkpoint),
+            "A second interrupted recovery discarded the committed checkpoint");
+    }
+    std::filesystem::remove(block);
+    for (int i = 0; i < 2; ++i)
+    {
+        CHistoryTrafficStore reopened;
+        reopened.Initialize(fixture.wstring());
+        const auto amount = reopened.GetAllTimeTotal();
+        Check(amount.rxBytes == 150 && amount.txBytes == 15 && reopened.GetRangeTotal(range).rxBytes == 150 &&
+            reopened.IsAllTimeHealthy() && !std::filesystem::exists(checkpoint), "State and raw history disagree on restart");
+    }
+    const auto metadata = Contents(fixture / L"app_traffic_history/2026/10/2026-10-16.quality.tsv");
+    Check(metadata.find("2026-10-16 ") != std::string::npos && metadata.find("2026-10-16 ") == metadata.rfind("2026-10-16 "),
+        "Commit or restart duplicated the same quality record");
+    fakeNow = original;
+    std::cout << "PASS: committed minute with blocked state and repeated restart, legacy=" << legacy << '\n';
+}
+
+void IpRecovery(const std::filesystem::path& fixture)
+{
+    CHistoryTrafficStore store;
+    store.Initialize(fixture.wstring());
+    store.GetAllTimeTotal();
+    const auto root = fixture / L"ip_traffic_history";
+    const auto identity = App(0, 0).identity;
+    const Traffic::RemoteAmounts bytes{ { identity, { { { 203, 0, 113, 2 }, 100, 7, 4 } } } };
+    auto now = fakeNow;
+    now.wHour = 10;
+    now.wMinute = 0;
+    const auto count = [&](CHistoryTrafficStore& target) {
+        return target.GetIpTotals(Day(), identity)[L"203.0.113.2"].rxBytes;
+    };
+    std::ofstream(root) << "blocked";
+    for (int i = 0; i < 3; ++i)
+    {
+        store.UpdateIpHistory(bytes, now);
+        ++now.wMinute;
+    }
+    Check(!store.IsIpWriteHealthy() && count(store) == 300, "Failed IP writes lost buffered minutes");
+    std::filesystem::remove(root);
+    store.UpdateIpHistory(bytes, now);
+    Check(store.IsIpWriteHealthy() && !store.DroppedIpBatches() && count(store) == 400, "IP retry discarded the oldest minute");
+    store.UpdateIpHistory(bytes, now);
+    Check(count(store) == 500, "Live deltas were omitted or counted twice");
+    for (auto& minute : store.m_ipMinutes) minute.lastWrite = 0;
+    store.UpdateIpHistory({}, now);
+    store.UpdateIpHistory({}, now, true);
+    Check(count(store) == 500, "Idle IP checkpoint duplicated bytes");
+    CHistoryTrafficStore read;
+    read.Initialize(fixture.wstring());
+    read.GetAllTimeTotal();
+    const auto path = root / L"2026/10/16/10-00.tsv";
+    const auto lock = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(lock != INVALID_HANDLE_VALUE, "Cannot lock IP fixture");
+    Check(count(read) == 400 && !read.IsIpReadHealthy(), "Partial IP scan was reported complete");
+    CloseHandle(lock);
+    Check(count(read) == 500 && read.IsIpReadHealthy() && count(read) == 500, "IP retry cached partial or duplicated totals");
+    read.GetIpTotals(Day(), L"another");
+    read.UpdateIpHistory(bytes, now);
+    Check(count(read) == 600, "Inactive cached app missed a concurrent write");
+    CHistoryTrafficStore twice;
+    twice.Initialize(fixture.wstring());
+    twice.GetAllTimeTotal();
+    Check(count(twice) == 600, "Same-minute restart overwrote previous IP samples");
+    std::cout << "PASS: IP write outage, idle deltas, failed read retry, repeated same-minute restart\n";
+}
+
+void IpQueueLimit(const std::filesystem::path& fixture)
+{
+    CHistoryTrafficStore s;
+    s.Initialize(fixture.wstring());
+    s.GetAllTimeTotal();
+    const auto root = fixture / L"ip_traffic_history";
+    std::ofstream(root) << "blocked";
+    const Traffic::RemoteAmounts bytes{ { L"ip-limit", { { { 203, 0, 113, 3 }, 100, 7, 4 } } } };
+    auto now = fakeNow;
+    for (now.wMinute = 0; now.wMinute <= s.m_ipMinutes.size(); ++now.wMinute)
+        s.UpdateIpHistory(bytes, now);
+    Check(!s.IsIpWriteHealthy() && s.DroppedIpBatches() == 1, "IP overflow was silent");
+    std::filesystem::remove(root);
+    s.UpdateIpHistory(bytes, now);
+    Check(s.IsIpWriteHealthy() && s.GetIpTotals(Day(), L"ip-limit").at(L"203.0.113.3").rxBytes ==
+        100 * (s.m_ipMinutes.size() + 1), "IP overflow evicted old data or prevented recovery");
+    now.wMinute = 0;
+    Check(s.GetIpTotals({now, now}, L"ip-limit").at(L"203.0.113.3").rxBytes == 100, "Oldest IP minute was overwritten");
+    std::cout << "PASS: bounded IP backlog, visible overflow and recovery\n";
+}
+
+void NumericFields()
+{
+    std::uint64_t decoded{};
+    Check(TryParseUInt64(L"18446744073709551615", decoded) && decoded == UINT64_MAX &&
+        !TryParseUInt64(L"18446744073709551616", decoded) && !TryParseUInt64(L"-1", decoded) &&
+        !TryParseUInt64(L"1x", decoded) && !TryParseUInt64(L"", decoded), "Decimal field validation changed");
+    for (std::uint64_t value = 0; value < 62; ++value)
+        Check(TryParseStoredAppId(std::wstring(1, kBase62Digits[value]), decoded) && decoded == value, "Base62 alphabet changed");
+    for (const std::uint64_t value : { 62ULL, 3843ULL, 3844ULL, 4294967296ULL, UINT64_MAX })
+        Check(TryParseStoredAppId(FormatStoredAppId(value), decoded) && decoded == value, "Base62 round trip failed");
+    for (const auto* invalid : { L"", L"00", L"01", L"!", L"ZZZZZZZZZZZ", L"100000000000" })
+        Check(!TryParseStoredAppId(invalid, decoded), "Invalid Base62 accepted");
+    std::cout << "PASS: strict decimal and Base62 alphabet, canonical forms and 64-bit bounds\n";
+}
+
 void GapOnlyMetadata(const std::filesystem::path& fixture)
 {
     fakeNow.wHour = 10; fakeNow.wMinute = 9;
@@ -739,7 +868,12 @@ int main(int argc, char** argv)
         }
         const auto root = std::filesystem::path(L"build") / (L"history-recovery-" + std::to_wstring(GetTickCount64()));
         DateParsing();
+        NumericFields();
         CrossMidnightRanges(root / L"cross-midnight");
+        StateFailureAtMidnight(root / L"committed-state", false);
+        StateFailureAtMidnight(root / L"legacy-state", true);
+        IpRecovery(root / L"ip-recovery");
+        IpQueueLimit(root / L"ip-limit");
         StreamingDailyExport(root / L"streaming-export");
         IdentityAndLegacy(root / L"identity");
         DamagedDictionaryAndRaw(root / L"dictionary-and-raw");
@@ -767,6 +901,7 @@ int main(int argc, char** argv)
         MissingOrStaleCheckpoint(root / L"missing-checkpoint", 0);
         MissingOrStaleCheckpoint(root / L"older-committed-checkpoint", 1);
         MissingOrStaleCheckpoint(root / L"older-pending-checkpoint", 2);
+        MissingOrStaleCheckpoint(root / L"committed-instead-of-pending", 3);
         return 0;
     }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }

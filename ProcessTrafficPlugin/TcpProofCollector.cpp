@@ -6,9 +6,9 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
-#include <cstdlib>
 #include <string_view>
 #include "TcpProofCollector.h"
+#include "Utils.h"
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "tdh.lib")
@@ -39,15 +39,19 @@ void RemoveAbandonedProofSessions()
         const auto* name = reinterpret_cast<const wchar_t*>(reinterpret_cast<const BYTE*>(item) + item->LoggerNameOffset);
         const auto capacity = (bytes - item->LoggerNameOffset) / sizeof(wchar_t);
         if (wcsnlen_s(name, capacity) == capacity || wcsncmp(name, prefix, std::size(prefix) - 1)) continue;
-        wchar_t* next{};
-        const auto pid = wcstoul(name + std::size(prefix) - 1, &next, 10);
-        if (!pid || *next++ != L'-') continue;
-        const auto birth = _wcstoui64(next, &next, 10);
-        if (!birth || *next++ != L'-') continue;
+        std::wstring_view suffix(name + std::size(prefix) - 1);
+        const auto readPart = [&](std::uint64_t& value) {
+            const auto end = suffix.find(L'-');
+            if (end == suffix.npos || !Utils::TryParseUInt64(suffix.substr(0, end), value) || !value) return false;
+            suffix.remove_prefix(end + 1);
+            return true;
+        };
+        std::uint64_t pid{}, birth{};
+        if (!readPart(pid) || pid > MAXDWORD || !readPart(birth)) continue;
         GUID guid{};
-        if (FAILED(CLSIDFromString(next, &guid)) || !IsEqualGUID(guid, item->Wnode.Guid)) continue;
+        if (FAILED(CLSIDFromString(suffix.data(), &guid)) || !IsEqualGUID(guid, item->Wnode.Guid)) continue;
         bool abandoned{};
-        const auto process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        const auto process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
         if (!process) abandoned = GetLastError() == ERROR_INVALID_PARAMETER;
         else
         {

@@ -57,6 +57,21 @@ std::wstring TrimExe(const std::wstring& exe_name)
 }
 }
 
+bool Utils::TryParseUInt64(std::wstring_view text, std::uint64_t& value)
+{
+    if (text.empty()) return false;
+    std::uint64_t parsed = 0;
+    for (const auto ch : text)
+    {
+        if (ch < L'0' || ch > L'9') return false;
+        const auto digit = static_cast<std::uint64_t>(ch - L'0');
+        if (parsed > (UINT64_MAX - digit) / 10) return false;
+        parsed = parsed * 10 + digit;
+    }
+    value = parsed;
+    return true;
+}
+
 std::wstring Utils::FormatRate(std::uint64_t bytes_per_sec)
 {
     return FormatValue(bytes_per_sec, true);

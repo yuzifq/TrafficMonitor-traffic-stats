@@ -406,8 +406,8 @@ std::vector<CProcNetPlugin::AppTrafficEntry> CProcNetPlugin::BuildHistoryApps(co
 
 CHistoryTrafficStore::IpTotals CProcNetPlugin::BuildHistoryIps(const CHistoryTrafficStore::DateTimeRange& range, const std::wstring& identity) const
 {
-    std::lock_guard<std::mutex> lock(m_historyMutex);
-    return m_historyStore.GetIpTotals(range, identity);
+    std::unique_lock<std::mutex> lock(m_historyMutex);
+    return m_historyStore.GetIpTotals(range, identity, &lock);
 }
 
 std::wstring CProcNetPlugin::BuildTotalsText(const CHistoryTrafficStore::DateTimeRange& range,
@@ -422,7 +422,8 @@ std::wstring CProcNetPlugin::BuildTotalsText(const CHistoryTrafficStore::DateTim
     const auto network = m_networkStore.GetRange(range);
     bool all_healthy{};
     const auto network_all = m_networkStore.GetAllTimeTotal(&all_healthy);
-    if (summary) *summary = { network.amount, network_all, selected, all, network.available, range_healthy, all_readable };
+    if (summary) *summary = { network.amount, network_all, selected, all, network.available && network.healthy,
+        range_healthy, all_readable, all_healthy };
     std::wstring text;
     if (network.available)
     {
@@ -535,6 +536,14 @@ std::wstring CProcNetPlugin::BuildDiagnosticsText(CHistoryTrafficStore::DisplayL
     amount({ L"Session hybrid ledger D/U: ", L"本次采集混合入账 下/上: " }, d.formalRx, d.formalTx);
     std::lock_guard<std::mutex> lock(m_historyMutex);
     line({ L"History write/checkpoint failures: ", L"历史写入或检查点失败: " }, m_historyWriteFailures);
+    if (m_networkStore.DroppedIntervals())
+        line({ L"Dropped network intervals: ", L"网卡丢弃区间: " }, m_networkStore.DroppedIntervals());
+    if (m_historyStore.DroppedIpBatches())
+        line({ L"Dropped IP batches: ", L"IP 丢弃批次: " }, m_historyStore.DroppedIpBatches());
+    if (!m_historyStore.IsIpWriteHealthy())
+        text += GetLocalizedText(language, { L"IP history: retrying write\r\n", L"IP 历史: 正在重试写入\r\n" });
+    if (!m_historyStore.IsIpReadHealthy())
+        text += GetLocalizedText(language, { L"IP history: incomplete read\r\n", L"IP 历史: 读取不完整\r\n" });
     text += GetLocalizedText(language, { L"History: ", L"历史保存: " });
     text += m_historyStore.IsWriteHealthy() ? GetLocalizedText(language, { L"OK", L"正常" }) :
         GetLocalizedText(language, { L"Write failed; retry pending", L"写入失败，等待重试" });
@@ -797,8 +806,8 @@ void CProcNetPlugin::UpdateHistory(bool flushIp)
     }
     // Also retry dirty checkpoints on idle ticks; process exit cannot call us.
     if (!m_historyStore.Checkpoint(true)) ++m_historyWriteFailures;
-    UpdateDiagnosticsLog();
     m_historyStore.UpdateIpHistory(m_collector.TakeRemoteBytes(), now, flushIp);
+    UpdateDiagnosticsLog();
 }
 
 void CProcNetPlugin::UpdateDiagnosticsLog()
@@ -810,7 +819,7 @@ void CProcNetPlugin::UpdateDiagnosticsLog()
     const auto d = m_collector.GetDiagnostics();
     const auto issues = d.captureUncertainIntervals + d.commitFailures + m_historyWriteFailures;
     const bool healthy = d.running && d.publications && !d.etw.queryError && (d.etw.clockType == 1 || d.etw.clockType == 2) &&
-        issues == m_startupLog.issues && m_historyStore.IsWriteHealthy() && m_networkStore.Healthy();
+        issues == m_startupLog.issues && m_historyStore.IsWriteHealthy() && m_networkStore.Healthy() && m_historyStore.IsIpWriteHealthy();
     m_startupLog.issues = issues;
     if (!m_startupLog.ShouldWrite(GetTickCount64(), healthy, keep)) return;
 
